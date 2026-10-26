@@ -35,7 +35,22 @@ function parseJson(text: string): { forMan: string; forWoman: string } {
   return { forMan: parsed.forMan, forWoman: parsed.forWoman };
 }
 
-export async function generateBlessing(matchId: number, regenerate = false): Promise<{ forMan: string; forWoman: string }> {
+// 并发去重：同一对配对的生成中请求复用同一个 Promise（/me 轮询期间不会重复打 LLM）
+const inflight = new Map<number, Promise<{ forMan: string; forWoman: string }>>();
+
+export function generateBlessing(matchId: number, regenerate = false): Promise<{ forMan: string; forWoman: string }> {
+  if (!regenerate) {
+    const existing = inflight.get(matchId);
+    if (existing) return existing;
+  }
+  const p = doGenerateBlessing(matchId, regenerate).finally(() => {
+    if (inflight.get(matchId) === p) inflight.delete(matchId);
+  });
+  inflight.set(matchId, p);
+  return p;
+}
+
+async function doGenerateBlessing(matchId: number, regenerate: boolean): Promise<{ forMan: string; forWoman: string }> {
   await ensureTable();
   const db = getDb();
   const [match] = await db.select().from(matches).where(eq(matches.id, matchId));

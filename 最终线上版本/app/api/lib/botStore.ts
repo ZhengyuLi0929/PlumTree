@@ -96,7 +96,7 @@ async function writeChatPreferences(profileId: number, preferences: Record<strin
   await writeChatFacts(profileId, facts);
 }
 
-async function appendChatFeedback(profileId: number, line: string) {
+export async function appendChatFeedback(profileId: number, line: string) {
   const [row] = await getDb().select().from(profiles).where(eq(profiles.id, profileId));
   if (!row) return;
   const facts = readChatFacts(row.chatFacts);
@@ -111,6 +111,7 @@ export function chatFactsForMatching(raw: string | null): { heightMin: number | 
   const pref = facts.preferences ?? {};
   const height = pref.heightMin;
   const bits = [
+    pref.summary, // 本人在「我的择偶需求」卡里确认/修改过的总结，最优先
     pref.regions,
     pref.personality,
     pref.dealbreakers,
@@ -365,13 +366,15 @@ export async function matchesOfWeek(weekKey: string, states?: string[]): Promise
   return states ? rows.filter((r) => states.includes(r.state)) : rows;
 }
 
-/** 历史已配组合（用于本周排除），key 形如 "男profileId:女profileId" */
+/** 历史已配组合（用于本周排除），key 形如 "男profileId:女profileId"。
+ *  只要配过——无论最终成行、被轮空还是已回访——本周及以后都不再重复；
+ *  唯一例外是管理员在「匹配结果」页手动指定同一对（手动优先级最高）。 */
 export async function previousPairKeys(weekKey: string): Promise<Set<string>> {
   await ensureTable();
   const rows = await getDb().select().from(matches);
   const set = new Set<string>();
   for (const r of rows) {
-    if (r.weekKey !== weekKey && r.state !== "cancelled") {
+    if (r.weekKey !== weekKey) {
       set.add(`${r.manProfileId}:${r.womanProfileId}`);
     }
   }

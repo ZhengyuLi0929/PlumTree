@@ -1,4 +1,4 @@
-// /me 布局：登录门禁 + 五个平行子路由（本周同桌的TA / 我的信箱 / 本周约会倾向 / 我的人格 / 修改密码）
+// /me 布局：登录门禁 + 六个平行子路由（我的资料 / 本周同桌的TA / 我的信箱 / 本周约会倾向 / 我的人格 / 修改密码）
 // 「我的信箱」带未读通知徽标；进入该路由即标记已读。
 import { useEffect } from "react";
 import { Link, Navigate, NavLink, Outlet, useLocation } from "react-router";
@@ -10,6 +10,7 @@ import { useMe, type MeCtx } from "./ctx";
 export { useMe } from "./ctx";
 
 const TABS = [
+  ["profile", "我的资料"],
   ["match", "本周同桌的TA"],
   ["chat", "我的信箱"],
   ["date", "本周约会倾向"],
@@ -21,7 +22,10 @@ export default function MeGate() {
   const location = useLocation();
   // 预览口令：/me?preview=142857（线上也可查看；写库只在本地开发环境生效）
   const preview = new URLSearchParams(window.location.search).get("preview") === "142857";
-  // 灰度开关已全量放开：默认人人可见五个 tab；?beta=0 临时回退旧版单页，?beta=1 恢复（模拟器仍按账号开启）
+  // 灰度开关：默认人人可见全部 tab；?beta=0 临时回退旧版单页（tz_beta 只决定 UI 形态）。
+  // ?beta=1 是灰度链接：恢复新 tab + 启用时间模拟。模拟头由 trpc provider 直接读当前 URL
+  // 的 beta=1 决定（不读本 storage），所以正式链接即使在同一标签页打开也绝对不会有模拟时间；
+  // 下面的 NavLink/Navigate 都会保留 location.search，灰度会话内跳 tab 不会丢 ?beta=1。
   const q = new URLSearchParams(window.location.search);
   if (q.get("beta") === "1") sessionStorage.setItem("tz_beta", "1");
   if (q.get("beta") === "0") sessionStorage.setItem("tz_beta", "0");
@@ -105,10 +109,10 @@ export default function MeGate() {
   );
 }
 
-/** /me 索引：beta 用户跳到本周同桌的TA；非 beta 保持旧版单页 */
+/** /me 索引：beta 用户跳到「我的资料」（tab 顺序第一个）；非 beta 保持旧版单页 */
 export function MeIndex() {
   const { data, preview, beta } = useMe();
-  if (beta) return <Navigate to={{ pathname: "/me/match", search: window.location.search }} replace />;
+  if (beta) return <Navigate to={{ pathname: "/me/profile", search: window.location.search }} replace />;
   const p = data.profile;
   return (
     <>

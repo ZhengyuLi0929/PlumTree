@@ -18,12 +18,17 @@ export const NOTIFY_TEXT = {
   inviteAccepted: `🎉 好耶！TA 接受了你的约会邀请！这周的约会就这么定啦，记得准时到哦～${TAIL}`,
   inviteRejected: `TA 婉拒了这一版约会邀请。别气馁，换个时间或地方再发一版吧～${TAIL}`,
   tuePrompt: `新的一周开始啦！🎈 本周三的约会匹配马上开始，先去打开「参加本周约会」的开关，填好想去的地点、活动和有空的时间哦～${TAIL}`,
+  matchReady: (card: string) => `💘 本周的同桌出炉啦！TA 是：${card}。快去「本周同桌的TA」看看 TA 的资料，今天就可以递出第一张纸条咯～${TAIL}`,
+  // 异地配对：双方都愿意交换微信后，丘比特把对方的微信号送到信箱
+  wechatReady: (contact: string) => `🎉 好消息！TA 也想认识你～TA 的微信号是：${contact}。加好友时备注「同桌的TA」，聊起第一段同城之外的故事吧！${TAIL}`,
+  // 异地配对：双方都想交换微信的周五提醒（替代普通配对的见面确认提醒）
+  friConfirmLd: `今天周五啦！🖐️ 你和 TA 不在同一个城市，这周就不约线下见面啦——要不要交换微信，线上继续聊？快去「本周同桌的TA」做个决定吧！${TAIL}`,
   friConfirm: `今天周五啦！🖐️ 聊了几天，快去做个决定：本周想和 TA 见面吗？${TAIL}`,
   feedback: `上周的约会怎么样呀？⭐ 来「约会回访」评个星、聊聊感受吧，你的意见对我们超重要！${TAIL}`,
 } as const;
 
-/** 发一条系统通知（进丘比特聊天框，notify=1 计入未读徽标） */
-export async function notifyUser(profileId: number, text: string, tag?: string, dayKey?: string) {
+/** 发一条系统通知（进丘比特聊天框，notify=1 计入未读徽标）。sim=灰度模拟期间产生，正式链接不展示、不计未读 */
+export async function notifyUser(profileId: number, text: string, tag?: string, dayKey?: string, sim = false) {
   await ensureTable();
   await getDb().insert(webMessages).values({
     fromProfileId: profileId,
@@ -33,17 +38,27 @@ export async function notifyUser(profileId: number, text: string, tag?: string, 
     notify: 1,
     tag: tag ?? null,
     dayKey: dayKey ?? cstDayKey(),
+    sim: sim ? 1 : 0,
   });
 }
 
-/** 未读通知数：notify=1 且晚于 notify_read_at */
-export async function unreadNotificationCount(profile: { id: number; notifyReadAt: Date | null }): Promise<number> {
+/** 未读通知数：notify=1 且晚于 notify_read_at。
+ *  隔离保证：① 灰度模拟产生的消息（sim=1）在正式链接一律不计入；
+ *  ② day_key 在「今天」之后的通知一律不计——那是早期模拟残留的「未来」消息
+ *  （模拟态下 todayKey = 模拟当天，照常可见）。 */
+export async function unreadNotificationCount(profile: { id: number; notifyReadAt: Date | null; simDate?: string | null }): Promise<number> {
   await ensureTable();
   const rows = await getDb()
     .select()
     .from(webMessages)
     .where(and(eq(webMessages.fromProfileId, profile.id), eq(webMessages.notify, 1)));
-  return rows.filter((r) => !profile.notifyReadAt || r.createdAt > profile.notifyReadAt).length;
+  const { effectiveNow } = await import("./webMember");
+  const todayKey = cstDayKey(effectiveNow({ simDate: profile.simDate ?? null }));
+  return rows.filter((r) =>
+    (profile.simDate || !r.sim) &&
+    (!r.dayKey || r.dayKey <= todayKey) &&
+    (!profile.notifyReadAt || r.createdAt > profile.notifyReadAt),
+  ).length;
 }
 
 export async function markNotificationsRead(profileId: number) {
@@ -75,18 +90,26 @@ export async function runDailyTriggers(profile: {
       .filter((t): t is string => Boolean(t)),
   );
   const match = await myActiveMatch(profile);
+  const sim = Boolean(profile.simDate);
 
   if (dow === 2 && !sentToday.has("tue-prompt") && !participatesThisWeek(profile.datePrefs)) {
-    await notifyUser(profile.id, NOTIFY_TEXT.tuePrompt, "tue-prompt", dayKey);
+    await notifyUser(profile.id, NOTIFY_TEXT.tuePrompt, "tue-prompt", dayKey, sim);
   }
   if ([3, 4, 5].includes(dow) && match && !sentToday.has("note-open")) {
-    await notifyUser(profile.id, NOTIFY_TEXT.noteOpen, "note-open", dayKey);
+    await notifyUser(profile.id, NOTIFY_TEXT.noteOpen, "note-open", dayKey, sim);
   }
   if (dow === 5 && match && ["sent", "chatting"].includes(match.state) && !sentToday.has("fri-confirm")) {
-    const myReply = match.manProfileId === profile.id ? match.manReply : match.womanReply;
-    if (!myReply) await notifyUser(profile.id, NOTIFY_TEXT.friConfirm, "fri-confirm", dayKey);
+    // 异地配对的周五提醒是「要不要交换微信」而不是「要不要见面」：
+    // 需要查双方档案的城市与异地意愿来判定（一天一次，两次查询可以接受）
+    const { isLongDistancePair } = await import("./webMember");
+    const [manP] = await db.select().from(profiles).where(eq(profiles.id, match.manProfileId));
+    const [womanP] = await db.select().from(profiles).where(eq(profiles.id, match.womanProfileId));
+    const ld = Boolean(manP && womanP && isLongDistancePair(manP, womanP));
+    const isMan = match.manProfileId === profile.id;
+    const myReply = ld ? (isMan ? match.wechatManReply : match.wechatWomanReply) : (isMan ? match.manReply : match.womanReply);
+    if (!myReply) await notifyUser(profile.id, ld ? NOTIFY_TEXT.friConfirmLd : NOTIFY_TEXT.friConfirm, "fri-confirm", dayKey, sim);
   }
   if ([1, 2].includes(dow) && match && ["dating", "confirmed"].includes(match.state) && !sentToday.has("feedback")) {
-    await notifyUser(profile.id, NOTIFY_TEXT.feedback, "feedback", dayKey);
+    await notifyUser(profile.id, NOTIFY_TEXT.feedback, "feedback", dayKey, sim);
   }
 }

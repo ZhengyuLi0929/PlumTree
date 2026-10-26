@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && esbuild api/boot.ts --platform=node --bundle --format=esm --outdir=dist --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\"",
+    "build:ops": "esbuild scripts/migrate-photos-to-cos.ts --platform=node --bundle --format=esm --outfile=dist/migrate-photos.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\"",
+    "deploy:staging": "bash scripts/deploy.sh staging",
+    "deploy:prod": "bash scripts/deploy.sh prod",
     "lint": "eslint .",
     "preview": "vite preview",
     "start": "NODE_ENV=production node dist/boot.js",
@@ -18,10 +21,12 @@
     "test:matching": "esbuild scripts/test-matching.ts --platform=node --bundle --format=esm --outfile=dist/test-matching.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/test-matching.mjs",
     "test:member": "esbuild scripts/test-member.ts --platform=node --bundle --format=esm --outfile=dist/test-member.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/test-member.mjs",
     "test:all": "esbuild scripts/test-all.ts --platform=node --bundle --format=esm --outfile=dist/test-all.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/test-all.mjs",
+    "import:week": "esbuild scripts/import-week-result.ts --platform=node --bundle --format=esm --outfile=dist/import-week-result.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/import-week-result.mjs",
     "test:dsmatch": "esbuild scripts/test-dsmatch.ts --platform=node --bundle --format=esm --outfile=dist/test-dsmatch.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/test-dsmatch.mjs",
     "gen:passwords": "esbuild scripts/gen-passwords.ts --platform=node --bundle --format=esm --outfile=dist/gen-passwords.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/gen-passwords.mjs",
     "reconcile:pairs": "esbuild scripts/reconcile-pairs.ts --platform=node --bundle --format=esm --outfile=dist/reconcile-pairs.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/reconcile-pairs.mjs",
     "import:merchants": "esbuild scripts/import-merchants.ts --platform=node --bundle --format=esm --outfile=dist/import-merchants.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/import-merchants.mjs",
+    "migrate:photos": "esbuild scripts/migrate-photos-to-cos.ts --platform=node --bundle --format=esm --outfile=dist/migrate-photos.mjs --alias:@db=./db --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\" && node dist/migrate-photos.mjs",
     "db:up": "docker compose up -d",
     "db:down": "docker compose down",
     "db:generate": "drizzle-kit generate",
@@ -115,5 +120,11 @@
     "prettier": "^3.7.4",
     "vitest": "^4.0.16",
     "drizzle-kit": "^0.31.8"
+  },
+  "allowScripts": {
+    "esbuild@0.27.2": true,
+    "esbuild@0.25.12": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.18.20": true
   }
 }

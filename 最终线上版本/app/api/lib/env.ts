@@ -31,6 +31,17 @@ export const env = {
   smsSignName: optional("SMS_SIGN_NAME"),
   smsOtpTemplate: optional("SMS_OTP_TEMPLATE"),
   smsNotifyTemplate: optional("SMS_NOTIFY_TEMPLATE"),
+  // 用户照片存储：
+  // - PHOTOS_DIR：本地文件系统模式的照片目录。生产环境必须指到代码目录之外
+  //   （如 /opt/tongzhuo-data/photos），让代码发布与用户数据目录彻底分离。
+  //   不配置时回退 <启动目录>/data/photos（本地开发的默认行为）。
+  // - COS_*：配置齐全后照片改存腾讯云 COS（对象存储，S3 兼容接口），
+  //   /api/photos/:file 仍由本服务代理回源，前端 URL 不变。
+  photosDir: optional("PHOTOS_DIR"),
+  cosBucket: optional("COS_BUCKET"),
+  cosRegion: optional("COS_REGION"),
+  cosSecretId: optional("COS_SECRET_ID"),
+  cosSecretKey: optional("COS_SECRET_KEY"),
   // 微信月老机器人（企业微信客服 + LLM）
   wecomCorpid: optional("WECOM_CORPID"),
   wecomKfSecret: optional("WECOM_KF_SECRET"),
@@ -65,4 +76,9 @@ export function aliyunSmsConfigured() {
 
 export function smsConfigured() {
   return tencentSmsConfigured() || aliyunSmsConfigured();
+}
+
+/** COS 对象存储是否配置齐全（齐全则照片存 COS，否则存本地文件系统） */
+export function cosConfigured() {
+  return Boolean(env.cosBucket && env.cosRegion && env.cosSecretId && env.cosSecretKey);
 }

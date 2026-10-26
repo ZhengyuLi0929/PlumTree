@@ -1,15 +1,15 @@
 // 「本周同桌的TA」与「我的信箱」两个 tab 的内容（从原 Me.tsx 拆出，逻辑零改动）
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { trpcErrorMessage } from "@/lib/errors";
 import MatchCardEmbed from "@/components/MatchCardEmbed";
 import type { CardPerson } from "@/lib/matchCard";
-import { PaperPlane, Toast, type Photo } from "./_shared";
+import { fmtMsgTime, PaperPlane, specificTimeOptions, TimeWheel, Toast, type Photo } from "./_shared";
 
 export function cstDow() {
   return new Date(Date.now() + 8 * 3600 * 1000).getUTCDay(); // 0=周日…6=周六
 }
-const NOTE_OPEN_DOWS = [3, 4, 5]; // 周三至周五
 const FEEDBACK_DOWS = [1, 2]; // 周一周二
 
 export function MatchmakerTab({ preview, name, view }: { preview: boolean; name: string; view: "card" | "chat" }) {
@@ -18,11 +18,23 @@ export function MatchmakerTab({ preview, name, view }: { preview: boolean; name:
 }
 
 type MatchInfo = {
-  match: { id: number; weekKey: string; state: string; reason: string | null; myReply: string | null; partnerReply: string | null } | null;
+  match: {
+    id: number; weekKey: string; state: string; reason: string | null; myReply: string | null; partnerReply: string | null;
+    /** 异地配对：双方不同城且都接受异地 → 周五不走选时间地点，改为「是否交换微信」 */
+    longDistance: boolean;
+    /** 交换微信表态（异地配对专用）：我 / TA 是否愿意，双方微信号是否已互发 */
+    wechatMyReply: string | null; wechatPartnerReply: string | null; wechatExchanged: boolean;
+  } | null;
   partner: { birthYear: number | null; city: string | null; job: string | null; height: number | null; mbti: string | null; intro: string | null; expectation: string | null; value: string | null; gender: string | null; typeCode: string | null; photos: Photo[] } | null;
   notes: { id: number; fromMe: boolean; content: string; createdAt: string }[];
   blessingForMe: string | null;
   quotaLeft: number;
+  /** 小纸条当前是否开放（周三至周五，或约定见面时间段前后半小时） */
+  noteOpen: boolean;
+  /** true = 当前处于见面窗口，纸条不限量 */
+  meetingOpen: boolean;
+  /** true = 参加了本周匹配但本周没有合适的约会对象（配对已发放，自己轮空） */
+  unmatchedNotice: boolean;
   sim: { date: string; label: string; dow: number } | null;
 };
 
@@ -42,18 +54,34 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
   const [fb, setFb] = useState<{ score: number; suggestion: string }>({ score: 0, suggestion: "" });
   const [toast, setToast] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatBoxRef = useRef<HTMLDivElement | null>(null);
+  const notesBoxRef = useRef<HTMLDivElement | null>(null);
   const flash = (m: string) => {
     setToast(m);
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(""), 2500);
   };
 
+  // 新消息进来自动滚到底（丘比特对话 + 小纸条）
+  const botCount = botHistory.data?.length ?? 0;
+  const noteCount = (info.data as MatchInfo | undefined)?.notes.length ?? 0;
+  useEffect(() => {
+    chatBoxRef.current?.scrollTo({ top: chatBoxRef.current.scrollHeight });
+  }, [botCount, botChat.isPending]);
+  useEffect(() => {
+    notesBoxRef.current?.scrollTo({ top: notesBoxRef.current.scrollHeight });
+  }, [noteCount]);
+
   const simNext = trpc.responses.memberSimNextDay.useMutation();
   const simReset = trpc.responses.memberSimReset.useMutation();
 
   const data = info.data as MatchInfo | undefined;
   const dow = data?.sim ? data.sim.dow : cstDow();
-  const noteOpen = NOTE_OPEN_DOWS.includes(dow);
+  // 周一、周二（含模拟周二）：本周配对还没空投，不展示任何对象信息——推荐语周三见，照片资料周五解锁
+  const earlyWeek = dow === 1 || dow === 2;
+  // 小纸条开关以后端为准：周三至周五每天一条；敲定见面后，见面时间段前后半小时不限量
+  const noteOpen = data?.noteOpen ?? [3, 4, 5].includes(dow);
+  const meetingOpen = data?.meetingOpen ?? false;
   const feedbackOpen = FEEDBACK_DOWS.includes(dow);
 
   const submitNote = () => {
@@ -130,8 +158,8 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
 
       {view === "card" ? (
       <>
-      {/* 模拟周二：配对还没影儿 */}
-      {data?.sim?.dow === 2 && (
+      {/* 周一/周二：配对还没影儿（真实日期和模拟周二都走这里；服务端这时也不会返回配对） */}
+      {earlyWeek && (
         <div className="rounded-3xl p-8 mb-4 text-center animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
           <div className="text-5xl mb-4">🌙</div>
           <h2 className="font-display text-xl mb-2" style={{ color: "#121212" }}>配对还没影儿呢</h2>
@@ -141,8 +169,12 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
         </div>
       )}
 
-      {/* 周三首次亮相：丘比特推荐语（而不是对方简介） */}
-      {data?.sim?.dow === 3 && data.match && (
+      {!earlyWeek && (
+      <>
+
+      {/* 周三/周四首次亮相：丘比特推荐语（而不是对方简介）。
+          模拟周三与真实周三/周四都展示；真实流程下推荐语还没生成好就先不展示这张卡 */}
+      {data?.match && (data?.sim?.dow === 3 || (!data?.sim && [3, 4].includes(dow) && Boolean(data.blessingForMe))) && (
         <div className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "linear-gradient(135deg, #F97028, #F489A3)", boxShadow: "0 8px 28px rgba(249,112,40,0.3)" }}>
           <p className="font-display text-lg mb-1" style={{ color: "#FFFDF6" }}>🎉 配对出炉！</p>
           {data.blessingForMe ? (
@@ -150,7 +182,9 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
           ) : (
             <p className="text-sm" style={{ color: "rgba(255,253,246,0.85)" }}>丘比特正在斟酌推荐语…刷新一下看看</p>
           )}
-          <p className="text-xs mt-3" style={{ color: "rgba(255,253,246,0.75)" }}>（生产流程：配对先在后台等管理员「确认发送」，这一步在模拟里帮你跳过了）</p>
+          {data?.sim && (
+            <p className="text-xs mt-3" style={{ color: "rgba(255,253,246,0.75)" }}>（生产流程：配对先在后台等管理员「确认发送」，这一步在模拟里帮你跳过了）</p>
+          )}
         </div>
       )}
 
@@ -158,7 +192,16 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
       <div className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
         <h2 className="font-display text-lg mb-3" style={{ color: "#121212" }}>本周的同桌</h2>
         {info.isLoading && <p className="text-sm" style={{ color: "#a3988a" }}>加载中…</p>}
-        {data && !data.match && <p className="text-sm" style={{ color: "#a3988a" }}>本周还没有匹配对象。</p>}
+        {/* 参加了本周匹配但轮空：配对已发放而自己没有合适对象 */}
+        {data && !data.match && data.unmatchedNotice && (
+          <div className="rounded-2xl p-4" style={{ background: "#FBF3E3" }}>
+            <p className="text-sm leading-relaxed" style={{ color: "#5a5347" }}>
+              很遗憾由于种种原因（包括但不限于见面地点、时间、性别比例失衡等），您本周没有合适的约会对象。欢迎下周继续参与匹配哦~
+            </p>
+          </div>
+        )}
+        {/* 没参加本周匹配（或配对还没发放）：保持原提示 */}
+        {data && !data.match && !data.unmatchedNotice && <p className="text-sm" style={{ color: "#a3988a" }}>本周还没有匹配对象。</p>}
         {data?.match && data.partner && (() => {
           // 周三、周四锁定：照片和介绍要到周五才解锁，先靠小纸条聊天
           const locked = [3, 4].includes(dow);
@@ -213,8 +256,24 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
         })()}
       </div>
 
-      {/* 约会安排（周五做见面确认；双方都想见之后安排时间地点） */}
-      {data?.match && <DatePlanSection match={data.match} dow={dow} />}
+      {/* 约会安排：整个流程（见面确认、时间地点选择）都在「我的信箱」里和丘比特一起完成 */}
+      {data?.match && datePlanVisible(data.match, dow) && (
+        <Link
+          to={{ pathname: "/me/chat", search: window.location.search }}
+          className="block rounded-3xl p-6 mb-4 animate-pop transition-all hover:scale-[1.01]"
+          style={{ background: "linear-gradient(135deg, #F97028, #F489A3)", boxShadow: "0 8px 28px rgba(249,112,40,0.3)" }}
+        >
+          <p className="font-display text-lg mb-1" style={{ color: "#FFFDF6" }}>💌 约会安排</p>
+          <p className="text-sm leading-relaxed" style={{ color: "rgba(255,253,246,0.95)" }}>
+            {["confirmed", "dating"].includes(data.match.state)
+              ? "你们都想见面！去「我的信箱」，丘比特正等着帮你俩定时间地点～"
+              : "今天可以做见面决定啦！去「我的信箱」告诉丘比特你的想法～"}
+          </p>
+          <p className="text-xs mt-2 font-semibold" style={{ color: "#FFFDF6" }}>去信箱看看 →</p>
+        </Link>
+      )}
+      </>
+      )}
 
       {/* 约会回访：星级 + 改进意见 */}
       <div className="rounded-3xl p-6 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
@@ -268,22 +327,35 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
       {/* 小纸条 */}
       <div className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
         <h2 className="font-display text-lg mb-1" style={{ color: "#121212" }}>递小纸条</h2>
-        <p className="text-xs mb-3" style={{ color: "#a3988a" }}>周三到周五，每天可以给 TA 递一张小纸条。</p>
+        <p className="text-xs mb-3" style={{ color: "#a3988a" }}>
+          周三到周五，每天可以给 TA 递一张小纸条；约好见面后，约定见面时间的前后半小时不限量开放，方便敲定碰头细节。
+        </p>
         {data?.match ? (
           <>
             {data.notes.length > 0 && (
-              <div className="flex flex-col gap-2 mb-3 max-h-48 overflow-auto">
+              <div ref={notesBoxRef} className="flex flex-col gap-2 mb-3 max-h-96 overflow-auto">
                 {data.notes.map((n) => (
-                  <div key={n.id} className={`text-sm rounded-2xl px-4 py-2.5 max-w-[85%] ${n.fromMe ? "self-end" : "self-start"}`}
-                    style={{ background: n.fromMe ? "#F97028" : "#F3ECD2", color: n.fromMe ? "#FFFDF6" : "#121212" }}>
-                    {n.content}
+                  <div key={n.id} className={`max-w-[85%] ${n.fromMe ? "self-end" : "self-start"}`}>
+                    <div className={`text-sm rounded-2xl px-4 py-2.5 ${n.fromMe ? "rounded-br-sm" : "rounded-bl-sm"}`}
+                      style={{ background: n.fromMe ? "#F97028" : "#F3ECD2", color: n.fromMe ? "#FFFDF6" : "#121212" }}>
+                      {n.content}
+                    </div>
+                    <p className={`text-[10px] mt-0.5 px-1 ${n.fromMe ? "text-right" : "text-left"}`} style={{ color: "#b6ab98" }}>
+                      {fmtMsgTime(n.createdAt)}
+                    </p>
                   </div>
                 ))}
               </div>
             )}
             {noteOpen ? (
-              data.quotaLeft > 0 ? (
-                <div className="flex gap-2">
+              meetingOpen || data.quotaLeft > 0 ? (
+                <>
+                  {meetingOpen && (
+                    <p className="text-xs mb-2 rounded-xl p-2" style={{ background: "#EAF5EE", color: "#3a7d5c" }}>
+                      约定见面时间的前后半小时，小纸条不限量——几点到、在哪碰头、怎么认出彼此，趁现在敲定～
+                    </p>
+                  )}
+                  <div className="flex gap-2">
                   <input
                     className="flex-1 px-4 py-3 rounded-xl text-sm outline-none"
                     style={{ background: "#F3ECD2", color: "#121212" }}
@@ -305,12 +377,13 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
                       <span className="inline-flex items-center gap-1.5"><PaperPlane />飞出去</span>
                     )}
                   </button>
-                </div>
+                  </div>
+                </>
               ) : (
                 <p className="text-sm" style={{ color: "#a3988a" }}>今天的小纸条额度用完啦，明天再来。</p>
               )
             ) : (
-              <p className="text-sm" style={{ color: "#a3988a" }}>小纸条只在周三、周四、周五可以发送。</p>
+              <p className="text-sm" style={{ color: "#a3988a" }}>小纸条一般在周三到周五开放；约好见面后，会在约定见面时间的前后半小时额外开放。</p>
             )}
           </>
         ) : (
@@ -318,7 +391,7 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
         )}
       </div>
 
-      {/* 丘比特对话（系统通知也会出现在这里） */}
+      {/* 丘比特对话（系统通知、约会安排卡片也出现在这里） */}
       <div className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
         <div className="flex items-center gap-3 mb-3">
           <img src="/cupid/preview-b09934.png" alt="丘比特" className="w-11 h-11 rounded-full object-cover" style={{ background: "#FBF3E3", border: "2px solid #F3ECD2" }} />
@@ -327,7 +400,7 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
             <p className="text-xs" style={{ color: "#a3988a" }}>丘比特会记下你说的每一句话。更了解你的偏好才能匹配到更合适的TA哦～</p>
           </div>
         </div>
-        <div className="flex flex-col gap-2 mb-3 max-h-64 overflow-auto">
+        <div ref={chatBoxRef} className="flex flex-col gap-2 mb-3 overflow-auto" style={{ maxHeight: "30rem" }}>
           {(botHistory.data ?? []).length === 0 && !botChat.isPending && (
             <div className="flex items-end gap-2 self-start max-w-[90%]">
               <img src="/cupid/preview-b09934.png" alt="" className="w-8 h-8 rounded-full object-cover shrink-0" style={{ background: "#FBF3E3" }} />
@@ -338,15 +411,21 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
           )}
           {(botHistory.data ?? []).map((m) =>
             m.fromMe ? (
-              <div key={m.id} className="text-sm rounded-2xl rounded-br-sm px-4 py-2.5 max-w-[85%] leading-relaxed self-end"
-                style={{ background: "#F97028", color: "#FFFDF6" }}>
-                {m.content}
+              <div key={m.id} className="max-w-[85%] self-end">
+                <div className="text-sm rounded-2xl rounded-br-sm px-4 py-2.5 leading-relaxed"
+                  style={{ background: "#F97028", color: "#FFFDF6" }}>
+                  {m.content}
+                </div>
+                <p className="text-[10px] mt-0.5 px-1 text-right" style={{ color: "#b6ab98" }}>{fmtMsgTime(m.createdAt)}</p>
               </div>
             ) : (
               <div key={m.id} className="flex items-end gap-2 self-start max-w-[90%]">
                 <img src="/cupid/preview-b09934.png" alt="" className="w-8 h-8 rounded-full object-cover shrink-0" style={{ background: "#FBF3E3" }} />
-                <div className="text-sm rounded-2xl rounded-bl-sm px-4 py-2.5 leading-relaxed" style={{ background: "#F3ECD2", color: "#121212" }}>
-                  {m.content}
+                <div>
+                  <div className="text-sm rounded-2xl rounded-bl-sm px-4 py-2.5 leading-relaxed" style={{ background: "#F3ECD2", color: "#121212" }}>
+                    {m.content}
+                  </div>
+                  <p className="text-[10px] mt-0.5 px-1" style={{ color: "#b6ab98" }}>{fmtMsgTime(m.createdAt)}</p>
                 </div>
               </div>
             ),
@@ -357,6 +436,8 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
               <p className="text-xs" style={{ color: "#a3988a" }}>丘比特正在输入…</p>
             </div>
           )}
+          {/* 约会安排流程卡：见面确认、时间地点选择都在对话框里完成（以丘比特消息的形式出现） */}
+          {data?.match && <DatePlanChatCard match={data.match} dow={dow} />}
         </div>
         <div className="flex gap-2">
           <input
@@ -391,13 +472,140 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
 type MerchantOpt = { id: number; name: string; address: string | null; area: string | null; category: string | null; fit: number };
 type DateOpts =
   | { ok: false; error: string }
-  | { ok: true; matchId: number; locked: { merchantId: number; timeSlot: string } | null; merchants: MerchantOpt[]; time: { slots: string[]; noOverlap: boolean } };
-type InviteRow = { id: number; fromMe: boolean; merchant: string; timeSlot: string; status: string };
+  | {
+      ok: true;
+      matchId: number;
+      locked: {
+        merchantId: number;
+        timeSlot: string;
+        specificTime: string | null;
+        signal: string | null;
+        merchantName?: string | null;
+        merchantAddress?: string | null;
+      } | null;
+      merchants: MerchantOpt[];
+      time: { slots: string[]; noOverlap: boolean };
+    };
+type InviteRow = { id: number; fromMe: boolean; merchant: string; timeSlot: string; specificTime: string | null; signal: string | null; status: string };
 
 /** 自己填地点的选项 id（商家列表之外的固定项） */
 const CUSTOM_PLACE = -1;
 
-function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]>; dow: number }) {
+/** 约会安排流程当前是否该出现：周五起做见面确认；双方都想见之后安排时间地点 */
+function datePlanVisible(match: NonNullable<MatchInfo["match"]>, dow: number): boolean {
+  const planningOpen = ["confirmed", "dating"].includes(match.state);
+  const confirmOpen = !planningOpen && [5, 6, 0].includes(dow);
+  return planningOpen || confirmOpen;
+}
+
+/** 对话框内嵌版：以丘比特消息的形式出现的约会安排卡片（见面确认 + 时间地点选择） */
+function DatePlanChatCard({ match, dow }: { match: NonNullable<MatchInfo["match"]>; dow: number }) {
+  if (!datePlanVisible(match, dow)) return null;
+  return (
+    <div className="flex items-start gap-2 self-start w-full max-w-[95%] mt-1">
+      <img src="/cupid/preview-b09934.png" alt="" className="w-8 h-8 rounded-full object-cover shrink-0 mt-1" style={{ background: "#FBF3E3" }} />
+      <div className="flex-1 rounded-2xl rounded-bl-sm p-4" style={{ background: "#FFFDF6", border: "2px solid #F3ECD2", boxShadow: "0 4px 16px rgba(18,18,18,0.06)" }}>
+        <DatePlanFlow match={match} dow={dow} />
+      </div>
+    </div>
+  );
+}
+
+/** 异地配对专属流程：周五起不问时间地点，改为「是否交换微信」。
+ *  双方都愿意 → 丘比特把微信号分别送进双方信箱；任一方不愿意 → 本周配对和平结束。 */
+function LongDistanceFlow({ match, dow }: { match: NonNullable<MatchInfo["match"]>; dow: number }) {
+  const utils = trpc.useUtils();
+  const exchange = trpc.responses.memberExchangeWechat.useMutation();
+  const [toast, setToast] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flash = (m: string) => {
+    setToast(m);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 3000);
+  };
+  const weekend = [6, 0].includes(dow);
+  const answer = (accept: boolean) => {
+    exchange.mutate({ accept }, {
+      onSuccess: (r) => {
+        if (r.ok) {
+          flash(r.exchanged ? "交换成功！微信号已飞进你的信箱 📮" : accept ? "已记下，等 TA 也点头就交换～" : "没关系，这周先好好生活～");
+          void utils.responses.memberMatchInfo.invalidate();
+        } else {
+          flash(r.error ?? "操作失败");
+        }
+      },
+      onError: (e) => flash(trpcErrorMessage(e, "操作失败")),
+    });
+  };
+  return (
+    <>
+      {/* 双方微信号已互发 */}
+      {match.wechatExchanged && (
+        <div className="rounded-2xl p-5" style={{ background: "linear-gradient(135deg, #F97028, #F489A3)" }}>
+          <p className="font-display text-lg mb-2" style={{ color: "#FFFDF6" }}>交换成功！🎉</p>
+          <p className="text-sm leading-relaxed" style={{ color: "rgba(255,253,246,0.95)" }}>
+            TA 的微信号已经由丘比特送进你的「信箱」啦。加好友时备注「同桌的TA」，开始你们的故事吧～
+          </p>
+        </div>
+      )}
+      {/* 任一方不愿意 / 周末未表态自动结束 */}
+      {!match.wechatExchanged && match.state === "declined" && (
+        <p className="text-sm leading-relaxed" style={{ color: "#5a5347" }}>
+          {match.wechatMyReply === "no"
+            ? "你选择这周先不交换联系方式，没关系，按自己的节奏来就好 💛"
+            : match.wechatPartnerReply === "no"
+              ? "TA 这周想先不交换联系方式。别灰心，下周丘比特继续帮你安排～"
+              : "周末到啦，这周没来得及完成交换。别灰心，下周丘比特继续帮你安排～"}
+        </p>
+      )}
+      {/* 我已表态愿意，等 TA */}
+      {!match.wechatExchanged && match.state !== "declined" && match.wechatMyReply && (
+        <div className="rounded-2xl p-4" style={{ background: "#FBF3E3" }}>
+          <p className="text-sm" style={{ color: "#3d3830" }}>
+            你愿意交换微信 ✅ 等 TA 也点头，丘比特就会把微信号分别送到你们手上～
+            {weekend && <span style={{ color: "#9a3412" }}> 都周末了 TA 还没表态，这周可能赶不上啦。</span>}
+          </p>
+        </div>
+      )}
+      {/* 我还没表态：选择卡片 */}
+      {!match.wechatExchanged && match.state !== "declined" && !match.wechatMyReply && (
+        <>
+          <p className="text-sm mb-1 leading-relaxed" style={{ color: "#5a5347" }}>
+            你和 TA 不在同一个城市，这周就不约线下见面啦～
+          </p>
+          <p className="text-sm mb-3 leading-relaxed" style={{ color: "#5a5347" }}>
+            想和 TA 交换微信，线上继续聊吗？
+            <span style={{ color: "#a3988a" }}>（只有你们双方都愿意，丘比特才会把微信号交给对方）</span>
+          </p>
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => answer(true)}
+              disabled={exchange.isPending}
+              className="w-full font-display text-sm py-3 rounded-full disabled:opacity-50 transition-all hover:scale-[1.02]"
+              style={{ background: "#F97028", color: "#FFFDF6" }}
+            >
+              愿意交换微信 💌
+            </button>
+            <button
+              type="button"
+              onClick={() => answer(false)}
+              disabled={exchange.isPending}
+              className="w-full font-display text-sm py-3 rounded-full disabled:opacity-50"
+              style={{ background: "#FFFDF6", color: "#7a7060", border: "2px solid #E8DCC0" }}
+            >
+              本周先不交换
+            </button>
+          </div>
+        </>
+      )}
+      <Toast msg={toast} />
+    </>
+  );
+}
+
+/** 约会安排流程本体（不含外壳）：见面意向确认 → 推荐商家 + 时段交集 + 具体时间轮盘 + 暗号 → 邀请/反邀请 */
+function DatePlanFlow({ match, dow }: { match: NonNullable<MatchInfo["match"]>; dow: number }) {
   const utils = trpc.useUtils();
   const optsQ = trpc.responses.memberDateOptions.useQuery(undefined, { refetchInterval: 15000 });
   const invitesQ = trpc.responses.memberInvites.useQuery(undefined, { refetchInterval: 15000 });
@@ -407,6 +615,8 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
   const [merchantId, setMerchantId] = useState<number | null>(null);
   const [customPlace, setCustomPlace] = useState("");
   const [timeSlot, setTimeSlot] = useState("");
+  const [specificTime, setSpecificTime] = useState("");
+  const [signal, setSignal] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [toast, setToast] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -443,21 +653,36 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
   const [reasonSent, setReasonSent] = useState(false);
   const opts = optsQ.data as DateOpts | undefined;
   const invites = (invitesQ.data?.invites ?? []) as InviteRow[];
-  const lockedMerchant = opts?.ok && opts.locked ? (opts.merchants.find((m) => m.id === opts.locked!.merchantId)?.name ?? "定好的商家") : null;
+  const lockedMerchant = opts?.ok && opts.locked
+    ? {
+        name: opts.locked.merchantName ?? opts.merchants.find((m) => m.id === opts.locked!.merchantId)?.name ?? "定好的商家",
+        address: opts.locked.merchantAddress ?? opts.merchants.find((m) => m.id === opts.locked!.merchantId)?.address ?? null,
+      }
+    : null;
   const incoming = invites.find((i) => !i.fromMe && i.status === "pending");
   const outgoing = invites.find((i) => i.fromMe && i.status === "pending");
   const rejectedOut = [...invites].reverse().find((i) => i.fromMe && i.status === "rejected");
   const weekend = [6, 0].includes(dow);
 
+  // 异地配对：不走选时间地点流程，整张卡替换为「是否交换微信」
+  if (match.longDistance) return <LongDistanceFlow match={match} dow={dow} />;
+
   const doSend = () => {
     const isCustom = merchantId === CUSTOM_PLACE;
-    if ((!merchantId || (isCustom && !customPlace.trim())) || !timeSlot) return flash("先选好地点和时间哦");
+    if ((!merchantId || (isCustom && !customPlace.trim())) || !timeSlot) return flash("先选好地点和时段哦");
+    if (!specificTime) return flash("再选一个具体的见面时间（滑轮盘选一个整点或半点）");
     if (!confirmed) return flash("记得勾选：已与商家确认时间");
-    send.mutate({ merchantId: isCustom ? null : merchantId, timeSlot, customPlace: isCustom ? customPlace.trim() : undefined }, {
+    send.mutate({
+      merchantId: isCustom ? null : merchantId,
+      timeSlot,
+      specificTime,
+      signal: signal.trim() || undefined,
+      customPlace: isCustom ? customPlace.trim() : undefined,
+    }, {
       onSuccess: (r) => {
         if (r.ok) {
           flash("邀请飞出去了！TA 接受就成行～");
-          setMerchantId(null); setCustomPlace(""); setTimeSlot(""); setConfirmed(false);
+          setMerchantId(null); setCustomPlace(""); setTimeSlot(""); setSpecificTime(""); setSignal(""); setConfirmed(false);
           void utils.responses.memberInvites.invalidate();
         } else flash(r.error ?? "发送失败");
       },
@@ -480,9 +705,7 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
   };
 
   return (
-    <div className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
-      <h2 className="font-display text-lg mb-3" style={{ color: "#121212" }}>约会安排</h2>
-
+    <>
       {/* 周五见面确认：还没定见不见之前，先不问时间地点 */}
       {!planningOpen && match.state === "declined" && (
         match.myReply === "no" ? (
@@ -571,25 +794,51 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
 
       {planningOpen && (
       <>
-      <p className="text-xs mb-3" style={{ color: "#a3988a" }}>都想见面！挑个地方、选个时间，把约会定下来。</p>
-
-      {/* 已定案 */}
-      {opts?.ok && opts.locked && (
-        <div className="rounded-2xl p-4" style={{ background: "linear-gradient(135deg, #F97028, #F489A3)" }}>
-          <p className="font-display text-lg mb-1" style={{ color: "#FFFDF6" }}>定了！🎉</p>
-          <p className="text-sm" style={{ color: "rgba(255,253,246,0.95)" }}>
-            {opts.locked.timeSlot} · {lockedMerchant}
-          </p>
-          <p className="text-xs mt-1" style={{ color: "rgba(255,253,246,0.8)" }}>记得提前一点点到，用心感受约会时光哦～</p>
-        </div>
+      {/* 邀请表单只在「无进行中邀请」时展开：收到邀请就先应答（拒绝后自动展开让你提新版），等回复时就耐心等 */}
+      {opts?.ok && !opts.locked && !incoming && !outgoing && (
+        <p className="text-xs mb-3 leading-relaxed" style={{ color: "#a3988a" }}>
+          都想见面！挑个地方、选个你俩都空的时段，再定一个具体的见面时间点，还可以留个暗号方便认出彼此～
+        </p>
       )}
+
+      {/* 已定案：大卡，时间、地点、暗号一眼看全 */}
+      {opts?.ok && opts.locked && (() => {
+        const dowLabel = opts.locked.timeSlot.includes("周六") ? "周六" : opts.locked.timeSlot.includes("周日") ? "周日" : "";
+        return (
+          <div className="rounded-2xl p-5 mb-3" style={{ background: "linear-gradient(135deg, #F97028, #F489A3)" }}>
+            <p className="font-display text-lg mb-3" style={{ color: "#FFFDF6" }}>定了！🎉</p>
+            <p className="font-display mb-1" style={{ color: "#FFFDF6", fontSize: "1.75rem", lineHeight: 1.2 }}>
+              {dowLabel && `${dowLabel} `}{opts.locked.specificTime ?? opts.locked.timeSlot}
+            </p>
+            {opts.locked.specificTime && (
+              <p className="text-xs mb-3" style={{ color: "rgba(255,253,246,0.8)" }}>（{opts.locked.timeSlot}）</p>
+            )}
+            <div className="rounded-xl px-4 py-3 mb-2" style={{ background: "rgba(255,253,246,0.16)" }}>
+              <p className="text-sm font-semibold leading-relaxed" style={{ color: "#FFFDF6" }}>
+                📍 {lockedMerchant?.name ?? "定好的商家"}
+              </p>
+              {lockedMerchant?.address && (
+                <p className="text-xs mt-1 leading-relaxed" style={{ color: "rgba(255,253,246,0.85)" }}>{lockedMerchant.address}</p>
+              )}
+            </div>{opts.locked.signal && (
+              <p className="text-sm leading-relaxed mb-2" style={{ color: "#FFFDF6" }}>🔑 暗号：{opts.locked.signal}</p>
+            )}
+            <p className="text-xs mt-2 leading-relaxed" style={{ color: "rgba(255,253,246,0.85)" }}>
+              记得提前一点点到～{opts.locked.specificTime ? "约定时间的前后半小时" : "约会时间段的前后半小时"}小纸条会不限量开放，临时找人就靠它了。
+            </p>
+          </div>
+        );
+      })()}
 
       {/* 收到邀请 */}
       {!opts?.ok || opts.locked ? null : incoming ? (
         <div className="rounded-2xl p-4 mb-3" style={{ background: "#EAF5EE" }}>
           <p className="font-display text-base mb-1" style={{ color: "#121212" }}>叮咚！TA 发来一个约会邀请 ✉️</p>
-          <p className="text-sm mb-3" style={{ color: "#3d3830" }}>{incoming.timeSlot} · {incoming.merchant}</p>
-          <div className="flex gap-2">
+          <p className="text-sm mb-1" style={{ color: "#3d3830" }}>
+            {incoming.timeSlot}{incoming.specificTime ? ` ${incoming.specificTime}` : ""} · {incoming.merchant}
+          </p>
+          {incoming.signal && <p className="text-sm mb-1" style={{ color: "#3d3830" }}>暗号：{incoming.signal}</p>}
+          <div className="flex gap-2 mt-3">
             <button onClick={() => doAnswer(incoming.id, true)} disabled={answer.isPending}
               className="flex-1 font-display text-sm py-3 rounded-full disabled:opacity-50" style={{ background: "#3a7d5c", color: "#FFFDF6" }}>
               接受！就这了
@@ -606,7 +855,7 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
       {opts?.ok && !opts.locked && outgoing && (
         <div className="rounded-2xl p-4 mb-3" style={{ background: "#FBF3E3" }}>
           <p className="text-sm" style={{ color: "#3d3830" }}>
-            你的邀请（{outgoing.timeSlot} · {outgoing.merchant}）正在等 TA 回复～
+            你的邀请（{outgoing.timeSlot}{outgoing.specificTime ? ` ${outgoing.specificTime}` : ""} · {outgoing.merchant}）正在等 TA 回复～
             {weekend && <span style={{ color: "#9a3412" }}> 都周末啦 TA 还没回，时间有点紧，做好这周转下周的心理准备哦。</span>}
           </p>
         </div>
@@ -616,13 +865,13 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
       {opts?.ok && !opts.locked && !outgoing && !incoming && rejectedOut && (
         <div className="rounded-2xl p-4 mb-3" style={{ background: "#FDEAE0" }}>
           <p className="text-sm" style={{ color: "#9a3412" }}>
-            TA 婉拒了你上一版邀请（{rejectedOut.timeSlot} · {rejectedOut.merchant}）。别气馁，换个时间或地方再发一版～
+            TA 婉拒了你上一版邀请（{rejectedOut.timeSlot}{rejectedOut.specificTime ? ` ${rejectedOut.specificTime}` : ""} · {rejectedOut.merchant}）。别气馁，换个时间或地方再发一版～
           </p>
         </div>
       )}
 
-      {/* 发起邀请表单 */}
-      {opts?.ok && !opts.locked && (
+      {/* 发起邀请表单（有进行中邀请时收起：先应答或等回复） */}
+      {opts?.ok && !opts.locked && !incoming && !outgoing && (
         <>
           {opts.time.noOverlap && (
             <p className="text-xs mb-3 rounded-xl p-2" style={{ background: "#FDEAE0", color: "#9a3412" }}>
@@ -665,10 +914,10 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
               />
             )}
           </div>
-          <p className="text-xs font-semibold mb-1.5" style={{ color: "#3d3830" }}>选个时间（你俩的空档交集）</p>
+          <p className="text-xs font-semibold mb-1.5" style={{ color: "#3d3830" }}>选个时段（你俩都空的时段交集）</p>
           <div className="flex flex-wrap gap-2 mb-3">
             {opts.time.slots.map((t) => (
-              <button key={t} type="button" onClick={() => setTimeSlot(t)}
+              <button key={t} type="button" onClick={() => { setTimeSlot(t); setSpecificTime(""); }}
                 className="text-xs px-4 py-2.5 rounded-full font-semibold transition-all"
                 style={{
                   background: timeSlot === t ? "#F97028" : "#FFFDF6",
@@ -680,6 +929,45 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
               </button>
             ))}
           </div>
+
+          {/* 具体时间：选定时段后出现轮盘，只能在时段范围内选整点/半点 */}
+          {timeSlot && (() => {
+            const options = specificTimeOptions(timeSlot);
+            return (
+              <div className="mb-3">
+                <p className="text-xs font-semibold mb-1.5" style={{ color: "#3d3830" }}>
+                  定个具体时间（滑动轮盘选一个；只能选「{timeSlot}」范围内的整点/半点）
+                </p>
+                {options ? (
+                  <TimeWheel options={options} value={specificTime || options[0]} onChange={setSpecificTime} />
+                ) : (
+                  <input
+                    className="w-full px-4 py-2.5 rounded-xl text-sm outline-none"
+                    style={{ background: "#FFFDF6", color: "#121212", border: "2px solid #E8DCC0" }}
+                    placeholder="填个整点或半点，如 18:30"
+                    maxLength={5}
+                    value={specificTime}
+                    onChange={(e) => setSpecificTime(e.target.value.trim())}
+                  />
+                )}
+                {specificTime && (
+                  <p className="text-xs mt-1.5 font-semibold" style={{ color: "#F97028" }}>约了 {timeSlot} {specificTime}</p>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* 见面暗号/穿着特征（可选）：帮两个人在店里认出彼此 */}
+          <p className="text-xs font-semibold mb-1.5" style={{ color: "#3d3830" }}>见面暗号或穿着特征（可选，方便认出彼此）</p>
+          <input
+            className="w-full px-4 py-2.5 rounded-xl text-sm outline-none mb-3"
+            style={{ background: "#FFFDF6", color: "#121212", border: "2px solid #E8DCC0" }}
+            placeholder="比如：我穿白色卫衣、背帆布包；或对暗号「同桌的你」"
+            maxLength={64}
+            value={signal}
+            onChange={(e) => setSignal(e.target.value)}
+          />
+
           <label className="flex items-start gap-2.5 cursor-pointer select-none mb-3">
             <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)}
               className="mt-0.5 w-4 h-4 shrink-0 accent-[#F97028]" />
@@ -704,7 +992,7 @@ function DatePlanSection({ match, dow }: { match: NonNullable<MatchInfo["match"]
       </>
       )}
       <Toast msg={toast} />
-    </div>
+    </>
   );
 }
 

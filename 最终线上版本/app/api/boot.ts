@@ -19,10 +19,24 @@ app.use("/api/trpc/*", async (c) => {
   });
 });
 app.route("/api/wecom", wecomRouter);
+// 健康检查：部署流水线用它确认新版本已起来。
+// BUILD_ID 由部署脚本在构建时写入 dist/BUILD_ID（本地开发没有该文件，返回 dev）。
+// 上线 prod 前的强制关卡就是比对「staging 正在运行的 buildId」与「本地刚构建的 buildId」。
+app.get("/api/health", async (c) => {
+  let buildId = "dev";
+  try {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    buildId = fs.readFileSync(path.resolve(process.cwd(), "dist", "BUILD_ID"), "utf8").trim() || "dev";
+  } catch {
+    // 本地开发环境没有 BUILD_ID，正常
+  }
+  return c.json({ ok: true, buildId, env: process.env.TZ_ENV || "prod" });
+});
 // 用户照片（模糊文件名；只读）
 app.get("/api/photos/:file", async (c) => {
   const { readPhoto } = await import("./lib/photos");
-  const hit = readPhoto(c.req.param("file"));
+  const hit = await readPhoto(c.req.param("file"));
   if (!hit) return c.json({ error: "Not Found" }, 404);
   return c.body(new Uint8Array(hit.buf), 200, { "Content-Type": hit.mime, "Cache-Control": "public, max-age=31536000, immutable" });
 });

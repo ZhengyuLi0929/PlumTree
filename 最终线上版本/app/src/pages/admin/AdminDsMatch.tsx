@@ -11,7 +11,7 @@ type DsResult = {
   eligibleCount: number;
   globalSum: number;
   droppedDuplicates: { name: string; keptWechat: string; droppedWechat: string }[];
-  skippedCount: { 异地: number; 同班: number };
+  skippedCount: { 配对过?: number; 异地: number; 同班: number; 时间无交集?: number; 地点无交集?: number };
   scoringFailures: string[];
   globalPairs: DsPair[];
   localMen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
@@ -24,9 +24,10 @@ export default function AdminDsMatch() {
   return <DsMatchPanel />;
 }
 
-function PairRow({ p, rank, dragSrc, onDragStart, onDrop }: {
+function PairRow({ p, rank, canDrag, dragSrc, onDragStart, onDrop }: {
   p: DsPair;
   rank?: number;
+  canDrag: boolean;
   dragSrc: DragSrc;
   onDragStart: (src: DragSrc) => void;
   onDrop: (target: { matchId: number; side: "man" | "woman" }) => void;
@@ -34,7 +35,7 @@ function PairRow({ p, rank, dragSrc, onDragStart, onDrop }: {
   const [open, setOpen] = useState(false);
   const hot = p.harmony >= 75;
   const chip = (side: "man" | "woman", name: string) => {
-    const draggable = p.matchId != null;
+    const draggable = canDrag && p.matchId != null;
     const isSrc = dragSrc?.matchId === p.matchId && dragSrc?.side === side;
     return (
       <span
@@ -110,7 +111,9 @@ function DsMatchPanel() {
   }, [tunablesQ.data]);
   // 任务跑完（done）时主动刷新结果，否则轮询一停就停在「还没有跑过匹配」
   useEffect(() => {
-    if (status.data?.state === "done") void utils.responses.dsMatchResult.invalidate();
+    if (status.data?.state === "done") {
+      void utils.responses.dsMatchResult.invalidate();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status.data?.state]);
 
@@ -128,6 +131,7 @@ function DsMatchPanel() {
       <Card title="匹配机制（v2 · 低成本）">
         <ol className="text-xs leading-relaxed pl-4 space-y-1" style={{ color: "#5a5347", listStyle: "decimal" }}>
           <li>读报名档案，同一人去重（留最新报名），过滤异地与同班。</li>
+          <li><b>硬前提</b>：历史配对过（以往任何一周、非取消）的组合不再重复匹配；双方「本周约会倾向」里的可约时间、倾向地点没有交集的也不配（这些数据周五约时间地点时还要用）。</li>
           <li>姓名脱敏成代号（M00/W00），AI 看不到真实姓名。</li>
           <li><b>规则预筛（零成本）</b>：用规则匹配（官配加分、兴趣互中、硬雷区）给每个人只留 <b>topK</b> 个候选，砍掉其余组合——这是省钱的关键。</li>
           <li><b>按对打分</b>：每个候选对一次调用，AI 同时扮演男方和女方各打三轮分（初见/一个月/长期）并写理由。JSON 小、几乎不失败。</li>
@@ -226,9 +230,12 @@ function DsMatchPanel() {
 
       {data ? (
         <>
-          <p className="text-sm mb-4" style={{ color: "#7a7060" }}>
-            上次运行：{new Date(data.ranAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} · 有效评分对 {data.eligibleCount} · 全局 {data.globalPairs.length} 对（和谐分和 {data.globalSum}） · 硬过滤：异地 {data.skippedCount.异地} / 同班 {data.skippedCount.同班}
-          </p>
+          <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+            <p className="text-sm" style={{ color: "#7a7060" }}>
+              运行时间：{new Date(data.ranAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} · 有效评分对 {data.eligibleCount} · 全局 {data.globalPairs.length} 对（和谐分和 {data.globalSum}）
+              <br />硬过滤：配对过 {data.skippedCount.配对过 ?? 0} / 异地 {data.skippedCount.异地} / 同班 {data.skippedCount.同班} / 时间无交集 {data.skippedCount.时间无交集 ?? 0} / 地点无交集 {data.skippedCount.地点无交集 ?? 0}
+            </p>
+          </div>
           {data.droppedDuplicates.length > 0 && (
             <Card title={`去重（丢掉较早的重复报名）· ${data.droppedDuplicates.length}`}>
               {data.droppedDuplicates.map((d, i) => (
@@ -237,13 +244,16 @@ function DsMatchPanel() {
             </Card>
           )}
           <Card title={`全局最优配对 · ${data.globalPairs.length} 对`}>
-            <p className="text-xs mb-3" style={{ color: "#a3988a" }}>要调整：按住一个人的名字拖到另一对的人身上即可交换（只对待发送的配对生效，「匹配结果」页签同步变化）。</p>
+            <p className="text-xs mb-3" style={{ color: "#a3988a" }}>
+              要调整：按住一个人的名字拖到另一对的人身上即可交换（只对待发送的配对生效，「匹配结果」页签同步变化）。
+            </p>
             <div className="flex flex-col gap-2">
               {data.globalPairs.map((p, i) => (
                 <PairRow
                   key={p.matchId ?? i}
                   p={p}
                   rank={i + 1}
+                  canDrag
                   dragSrc={dragSrc}
                   onDragStart={setDragSrc}
                   onDrop={(target) => {

@@ -32,7 +32,7 @@ async function main() {
   if (!hasDatabase()) { console.error("需要 DATABASE_URL"); process.exit(1); }
 
   type Res = { ok: boolean; code: string; message: string; data: any; headers?: Headers };
-  const QUERIES = new Set(["memberMe", "roster", "adminMe", "visitStats", "stats", "statsV2", "statsV3", "poolList", "airdropQueue", "merchantsList", "redemptionsList", "export", "exportOps", "ping", "memberMatchInfo", "memberBotHistory", "dsGetPrompt", "dsGetTunables", "dsMatchStatus", "dsMatchResult", "airdropPreview", "userDetail", "memberDateOptions", "memberInvites"]);
+  const QUERIES = new Set(["memberMe", "roster", "adminMe", "visitStats", "stats", "statsV2", "statsV3", "poolList", "airdropQueue", "merchantsList", "redemptionsList", "export", "exportOps", "ping", "memberMatchInfo", "memberBotHistory", "dsGetPrompt", "dsGetTunables", "dsMatchStatus", "dsMatchResult", "airdropPreview", "userDetail", "memberDateOptions", "memberInvites", "adminMessages", "adminMessageUsers"]);
   async function call(proc: string, input?: unknown, cookie?: string, auth?: string): Promise<Res> {
     const isQuery = QUERIES.has(proc);
     const url = `http://test.local/api/trpc/responses.${proc}${isQuery && input !== undefined ? `?input=${encodeURIComponent(JSON.stringify({ json: input }))}` : ""}`;
@@ -171,7 +171,7 @@ async function main() {
 
     // ============ E. 约会倾向 ============
     console.log("E. 约会倾向");
-    const dp = await call("memberSaveDatePrefs", { participate: true, locations: ["五棵松"], activities: ["一起吃顿饭"], times: ["周六晚上"] }, cookieA);
+    const dp = await call("memberSaveDatePrefs", { participate: true, locations: ["五棵松"], activities: ["一起吃顿饭"], times: ["周六晚饭时间（17以后）"] }, cookieA);
     assert("E1 保存倾向 → ok", dp.ok);
     const meDp = await call("memberMe", undefined, cookieA, "POST");
     assert("E2 memberMe 回读 participate=true", meDp.data.profile.participate === true);
@@ -214,7 +214,10 @@ async function main() {
     assert("G3 /admin 不计访问", v2.ok && v2.data.stored === false);
     const vs = await app.fetch(new Request("http://test.local/api/trpc/responses.visitStats", { headers: { authorization: adminAuth } }));
     const vsJson = (await vs.json()) as any;
-    assert("G4 visitStats 返回 30 天数组", vsJson.result?.data?.json?.days?.length === 30);
+    const vsDays = vsJson.result?.data?.json?.days ?? [];
+    assert("G4 visitStats 默认全部范围：覆盖首末天且含今天的访问", vsDays.length >= 1 && vsDays[vsDays.length - 1]?.count >= 1);
+    const vs30 = await call("visitStats", { range: "30" }, undefined, adminAuth);
+    assert("G4b visitStats range=30 返回 30 天数组", vs30.ok && vs30.data.days?.length === 30);
 
     // ============ H. 纯函数与库 ============
     console.log("H. 纯函数与库");
@@ -342,6 +345,9 @@ async function main() {
     assert("I11 网页对话有回复", chatRes.ok && typeof chatRes.data.reply === "string" && chatRes.data.reply.length > 0);
     const hist = await call("memberBotHistory", undefined, cookieA);
     assert("I12 对话历史已落库", hist.ok && hist.data.length >= 2, hist.ok ? `len=${hist.data.length}` : hist.message);
+    // 时区回归：消息 createdAt 必须是真实时刻（drizzle 会话时区若为 +8 会整体偏 8 小时）
+    const lastTs = new Date(hist.ok ? hist.data[hist.data.length - 1].createdAt : 0).getTime();
+    assert("I12b 消息时间戳是真实时刻（无 +8h 偏移）", Math.abs(Date.now() - lastTs) < 5 * 60 * 1000, `createdAt=${new Date(lastTs).toISOString()} now=${new Date().toISOString()}`);
     await new Promise((r) => setTimeout(r, 1200));
     const [profA] = await db.select().from(schema.profiles).where(eq(schema.profiles.id, pM.id));
     assert("I13 对话沉淀到 chat_facts", Boolean(profA.chatFacts && profA.chatFacts.includes("mock-extract")), profA.chatFacts ?? "空");
@@ -355,14 +361,21 @@ async function main() {
     assert("I15 回访写入 matches（score=4, done, 改进意见落库）", m1Fb.score === 4 && m1Fb.state === "done" && m1Fb.feedbackNote === "希望下次推荐更近的地方");
     const fbBad = await call("memberWebFeedback", { score: 2 }, cookieDup);
     assert("I16 差评回访 → 也收（出池由调度侧查）", fbBad.ok);
+    // 被轮空（cancelled）的配对也要能回访：很多对线下自行见了面，没走网页确认流程
+    await db.update(schema.matches).set({ state: "cancelled" }).where(eq(schema.matches.id, m1id));
+    const fbCancelled = await call("memberWebFeedback", { score: 5, suggestion: "我们自己约上了" }, cookieA);
+    assert("I17 轮空的配对也能回访", fbCancelled.ok && fbCancelled.data.ok === true);
+    const [m1Cancelled] = await db.select().from(schema.matches).where(eq(schema.matches.id, m1id));
+    assert("I17b 轮空回访：分数落库但状态保持 cancelled（不影响重复匹配口径）", m1Cancelled.score === 5 && m1Cancelled.state === "cancelled");
     delete process.env.BOT_FORCE_PHASE;
 
     // ============ J. 约会邀请与偏好强制 ============
     console.log("J. 约会邀请与偏好强制");
+    process.env.BOT_FORCE_PHASE = "dating"; // 约会安排只在周五-周日相位开放，测试与当天真实星期解耦
     // J1 开开关但三类偏好全空 → 拒
     const dpBad = await call("memberSaveDatePrefs", { participate: true, locations: [], activities: [], times: [] }, cookieA);
     assert("J1 参加开关但偏好空 → 拒", !dpBad.ok && dpBad.message.includes("填齐"));
-    const dpGood = await call("memberSaveDatePrefs", { participate: true, locations: ["五棵松"], activities: ["一起吃顿饭"], times: ["周六晚上"] }, cookieA);
+    const dpGood = await call("memberSaveDatePrefs", { participate: true, locations: ["五棵松"], activities: ["一起吃顿饭"], times: ["周六晚饭时间（17以后）"] }, cookieA);
     assert("J2 偏好填齐 → ok", dpGood.ok);
 
     // 邀请流程（新造一对 confirmed）
@@ -374,8 +387,16 @@ async function main() {
     assert("J3 约会选项返回商家与时间槽", optsR.ok && optsR.data.ok === true && optsR.data.merchants.length > 0 && optsR.data.time.slots.length > 0);
     const merchTop = optsR.data.merchants[0];
     const slot = optsR.data.time.slots[0];
-    const inv = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot }, cookieA);
-    assert("J4 发出邀请 → ok", inv.ok && inv.ok === undefined ? true : inv.ok && inv.data.ok === true);
+    // 具体时间：从时段标签的第一个数字推出范围内的一个半点（如「…（17以后）」→ 17:30；「…（9-11）」→ 09:30）
+    const slotStart = Number(slot.match(/(\d{1,2})/)![1]);
+    const specificTime = `${String(slotStart).padStart(2, "0")}:30`;
+    const outOfRangeTime = `${String((slotStart + 12) % 24).padStart(2, "0")}:00`;
+    const noTime = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot }, cookieA);
+    assert("J3b 缺具体时间 → 拒", !noTime.ok || noTime.data?.ok === false);
+    const badTime = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot, specificTime: outOfRangeTime }, cookieA);
+    assert("J3c 具体时间不在时段内 → 拒", badTime.ok && badTime.data.ok === false);
+    const inv = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot, specificTime, signal: "穿白色卫衣" }, cookieA);
+    assert("J4 发出邀请（含具体时间+暗号）→ ok", inv.ok && inv.ok === undefined ? true : inv.ok && inv.data.ok === true);
     const invBad = await call("memberAnswerInvite", { inviteId: 1, accept: true }, cookieA);
     // 自己发的邀请不能自己接：先拿邀请 id
     const invList = await call("memberInvites", undefined, cookieDup);
@@ -386,9 +407,209 @@ async function main() {
     const ans = await call("memberAnswerInvite", { inviteId: incoming.id, accept: true }, cookieDup);
     assert("J7 对方接受 → 锁定", ans.ok && ans.data.accepted === true);
     const after = await call("memberDateOptions", undefined, cookieA);
-    assert("J8 定案写入 matches（merchant+timeSlot）", after.data.locked?.merchantId === merchTop.id && after.data.locked?.timeSlot === slot);
-    const again = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot }, cookieA);
+    assert("J8 定案写入 matches（merchant+timeSlot+具体时间+暗号）",
+      after.data.locked?.merchantId === merchTop.id && after.data.locked?.timeSlot === slot
+      && after.data.locked?.specificTime === specificTime && after.data.locked?.signal === "穿白色卫衣");
+    assert("J8b 邀请列表也带具体时间与暗号", incoming.specificTime === specificTime && incoming.signal === "穿白色卫衣");
+    const again = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot, specificTime }, cookieA);
     assert("J9 定案后不能再发邀请", again.ok && again.data.ok === false);
+    // ============ K. 匹配生成规则：手动优先 & 历史不重复 & 确认发送可见 ============
+    console.log("K. 匹配生成规则");
+    const { and: andK } = await import("drizzle-orm");
+    const schedulerLib = await import("../api/lib/scheduler");
+    const reconcileLib = await import("../api/lib/reconcile");
+    const botStoreLib = await import("../api/lib/botStore");
+    const airdropLib = await import("../api/lib/airdrop");
+    const dsMatchLib = await import("../api/lib/dsMatch");
+    const kDprefs = JSON.stringify({ participate: true, weekKey: week, locations: ["五棵松"], activities: ["一起吃顿饭"], times: ["周六晚饭时间（17以后）"] });
+    await db.insert(schema.profiles).values([
+      { sessionId: "zzt-k-m1", name: `${P}凯男一`, wechat: "zzt_k_m1", phone: "13897000011", gender: "男", birthYear: 1997, city: "北京", gradClass: "2016届1班", datePrefs: kDprefs, consentAt: new Date() },
+      { sessionId: "zzt-k-w1", name: `${P}凯女一`, wechat: "zzt_k_w1", phone: "13897000012", gender: "女", birthYear: 1998, city: "北京", gradClass: "2016届2班", datePrefs: kDprefs, consentAt: new Date() },
+      { sessionId: "zzt-k-m2", name: `${P}凯男二`, wechat: "zzt_k_m2", phone: "13897000013", gender: "男", birthYear: 1997, city: "北京", gradClass: "2016届1班", datePrefs: kDprefs, consentAt: new Date() },
+      { sessionId: "zzt-k-w2", name: `${P}凯女二`, wechat: "zzt_k_w2", phone: "13897000014", gender: "女", birthYear: 1998, city: "北京", gradClass: "2016届2班", datePrefs: kDprefs, consentAt: new Date() },
+    ]);
+    const kProfs = await db.select().from(schema.profiles).where(inArray(schema.profiles.sessionId, ["zzt-k-m1", "zzt-k-w1", "zzt-k-m2", "zzt-k-w2"]));
+    const kid: Record<string, number> = Object.fromEntries(kProfs.map((p) => [p.sessionId, p.id]));
+    await db.insert(schema.matchPool).values([
+      { profileId: kid["zzt-k-m1"], orgTag: "zzt-k-tag", gender: "男" },
+      { profileId: kid["zzt-k-w1"], orgTag: "zzt-k-tag", gender: "女" },
+      { profileId: kid["zzt-k-m2"], orgTag: "zzt-k-tag", gender: "男" },
+      { profileId: kid["zzt-k-w2"], orgTag: "zzt-k-tag", gender: "女" },
+    ]);
+    // 上周配过且被轮空（cancelled）的组合：本周起也不再重复
+    const prevWeek = enrollLib.isoWeekKey(new Date(Date.now() - 7 * 86400000));
+    await db.insert(schema.matches).values({ weekKey: prevWeek, manProfileId: kid["zzt-k-m1"], womanProfileId: kid["zzt-k-w1"], state: "cancelled", reason: `${P}历史轮空` });
+    const prevKeys = await botStoreLib.previousPairKeys(week);
+    assert("K1 上周配过的组合（即使被轮空）本周也排除", prevKeys.has(`${kid["zzt-k-m1"]}:${kid["zzt-k-w1"]}`));
+    // 手动配对锁：match_pairs 涉及的人视为已匹配完毕
+    await db.insert(schema.matchPairs).values({ weekKey: week, leftSession: "zzt-k-m2", rightSession: "zzt-k-w2", note: `${P}手动` });
+    const locks = await reconcileLib.manualLocks(week);
+    assert("K2 手动配对锁定两人（视为匹配完毕）", locks.ids.has(kid["zzt-k-m2"]) && locks.ids.has(kid["zzt-k-w2"]) && locks.keys.has(`${kid["zzt-k-m2"]}:${kid["zzt-k-w2"]}`));
+    await reconcileLib.reconcileManualPairs(week);
+    const manualRows = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), eq(schema.matches.manProfileId, kid["zzt-k-m2"]), eq(schema.matches.womanProfileId, kid["zzt-k-w2"])));
+    assert("K3 手动配对同步进 matches（pending_send · 手动匹配）", manualRows.length === 1 && manualRows[0].state === "pending_send" && (manualRows[0].reason ?? "").includes("手动匹配"));
+    const manualMatchId = manualRows[0]?.id ?? 0;
+    // 周三自动匹配：手动的人不介入；唯一候选是历史组合的凯男一/凯女一只能轮空
+    await schedulerLib.runWeeklyMatching(week);
+    const kIds = [kid["zzt-k-m1"], kid["zzt-k-w1"], kid["zzt-k-m2"], kid["zzt-k-w2"]];
+    const involvingK = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), or(inArray(schema.matches.manProfileId, kIds), inArray(schema.matches.womanProfileId, kIds))));
+    const autoRows = involvingK.filter((m) => m.id !== manualMatchId);
+    assert("K4 自动匹配：手动者不介入 + 历史组合不重复（四人无新配对）", autoRows.length === 0, JSON.stringify(autoRows.map((r) => [r.manProfileId, r.womanProfileId, r.reason])));
+    // AI 重跑清空上一轮 AI 行，但保留手动配对行
+    const staleAi = await db.insert(schema.matches).values({ weekKey: week, manProfileId: kid["zzt-k-m1"], womanProfileId: kid["zzt-k-w1"], state: "pending_send", reason: "AI匹配 · 和谐 88（男 90 / 女 86）" });
+    const staleAiId = Number(staleAi[0].insertId);
+    // 本周已有配对行（非轮空）的人，自动匹配不再重复生成新行
+    await schedulerLib.runWeeklyMatching(week);
+    const involvingK2 = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), or(inArray(schema.matches.manProfileId, kIds), inArray(schema.matches.womanProfileId, kIds))));
+    const autoRows2 = involvingK2.filter((m) => m.id !== manualMatchId && m.id !== staleAiId);
+    assert("K4b 本周已有配对行的人不再被自动匹配重复生成", autoRows2.length === 0, JSON.stringify(autoRows2.map((r) => [r.manProfileId, r.womanProfileId, r.reason])));
+    await dsMatchLib.clearStaleAiMatches(week, locks.keys);
+    const [staleGone] = await db.select().from(schema.matches).where(eq(schema.matches.id, staleAiId));
+    const [manualKept] = await db.select().from(schema.matches).where(eq(schema.matches.id, manualMatchId));
+    assert("K5 AI 重跑只清 AI 行，手动配对行保留", !staleGone && Boolean(manualKept) && manualKept.state === "pending_send");
+    // 确认发送：短信未配置（测试环境）也要标记已发送，让用户在网页端看到配对；且已发送的可补发
+    const air = await airdropLib.sendAirdrop(manualMatchId);
+    const [afterAir] = await db.select().from(schema.matches).where(eq(schema.matches.id, manualMatchId));
+    assert("K6 确认发送后对用户可见（state→sent，不因短信未配置卡住）", afterAir.state === "sent" && air.sent === 0, JSON.stringify(air.details));
+    // 网页端主通道：双方信箱收到丘比特的「本周同桌出炉」消息
+    const matchMsgs = await db.select().from(schema.webMessages).where(or(eq(schema.webMessages.fromProfileId, kid["zzt-k-m2"]), eq(schema.webMessages.fromProfileId, kid["zzt-k-w2"])));
+    const readyMsgs = matchMsgs.filter((m) => m.notify === 1 && m.content.includes("本周的同桌出炉"));
+    assert("K6b 确认发送后双方信箱收到丘比特匹配提示", readyMsgs.length === 2 && readyMsgs.some((m) => m.fromProfileId === kid["zzt-k-m2"]) && readyMsgs.some((m) => m.fromProfileId === kid["zzt-k-w2"]), JSON.stringify(matchMsgs.map((m) => m.content.slice(0, 20))));
+    const air2 = await airdropLib.sendAirdrop(manualMatchId);
+    const readyMsgs2 = (await db.select().from(schema.webMessages).where(or(eq(schema.webMessages.fromProfileId, kid["zzt-k-m2"]), eq(schema.webMessages.fromProfileId, kid["zzt-k-w2"])))).filter((m) => m.notify === 1 && m.content.includes("本周的同桌出炉"));
+    assert("K7 已发送的配对可再次补发短信（不重复发信箱消息）", air2.total === 2 && readyMsgs2.length === 2);
+    // 撤掉手动配对：match_pairs 与未发送的 matches 行一起清，两人回到匹配池
+    await db.update(schema.matches).set({ state: "pending_send" }).where(eq(schema.matches.id, manualMatchId));
+    const [pairRow] = await db.select().from(schema.matchPairs).where(andK(eq(schema.matchPairs.weekKey, week), eq(schema.matchPairs.leftSession, "zzt-k-m2")));
+    const rmPair = await call("removePair", { id: pairRow.id }, undefined, adminAuth);
+    const [manualGone] = await db.select().from(schema.matches).where(eq(schema.matches.id, manualMatchId));
+    const locksAfter = await reconcileLib.manualLocks(week);
+    assert("K8 撤掉手动配对：未发送行同步清除，锁解除", rmPair.ok && !manualGone && !locksAfter.ids.has(kid["zzt-k-m2"]));
+
+    // ============ L. 后台消息查看 / 轮空通知 / 异地交换微信 ============
+    console.log("L. 消息后台 · 轮空通知 · 异地换微信");
+    const { and: andL } = await import("drizzle-orm");
+    const webMemberLib = await import("../api/lib/webMember");
+    const notifyLib = await import("../api/lib/notify");
+    const invitesLib = await import("../api/lib/invites");
+    // 本周五/周六的日历日期（作为模拟日期，让测试在一周任何一天跑都不受真实星期几影响）
+    const cstNowL = new Date(Date.now() + 8 * 3600 * 1000);
+    const dowL = cstNowL.getUTCDay();
+    const dayStrL = (d: Date) => d.toISOString().slice(0, 10);
+    const friL = dayStrL(new Date(cstNowL.getTime() + (((5 - dowL) + 7) % 7) * 86400000));
+    const satL = dayStrL(new Date(cstNowL.getTime() + (((6 - dowL) + 7) % 7) * 86400000));
+    const lDprefs = JSON.stringify({ participate: true, weekKey: week, locations: ["五棵松"], activities: ["一起吃饭"], times: ["周六晚饭时间（17以后）"] });
+    await db.insert(schema.profiles).values([
+      // L 对1：异地（上海男×北京女），双方都接受异地 → 走换微信全流程
+      { sessionId: "zzt-l-m1", name: `${P}埃男一`, wechat: "zzt_l_m1_wx", phone: "13897000021", gender: "男", birthYear: 1997, city: "上海", acceptDistance: "接受", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      { sessionId: "zzt-l-w1", name: `${P}埃女一`, wechat: "zzt_l_w1_wx", phone: "13897000022", gender: "女", birthYear: 1998, city: "北京", acceptDistance: "看情况", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      // L 对2：异地，男方不愿意 → declined
+      { sessionId: "zzt-l-m2", name: `${P}埃男二`, wechat: "zzt_l_m2_wx", phone: "13897000023", gender: "男", birthYear: 1997, city: "上海", acceptDistance: "接受", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      { sessionId: "zzt-l-w2", name: `${P}埃女二`, wechat: "zzt_l_w2_wx", phone: "13897000024", gender: "女", birthYear: 1998, city: "北京", acceptDistance: "接受", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      // L 对3：参加者但没有任何配对行 → 轮空通知
+      { sessionId: "zzt-l-m3", name: `${P}埃男三`, wechat: "zzt_l_m3_wx", phone: "13897000025", gender: "男", birthYear: 1997, city: "北京", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      // L 对4：未参加者 → 不显示轮空通知
+      { sessionId: "zzt-l-w3", name: `${P}埃女三`, wechat: "zzt_l_w3_wx", phone: "13897000026", gender: "女", birthYear: 1998, city: "北京", datePrefs: JSON.stringify({ participate: false, weekKey: week }), simDate: friL, consentAt: new Date() },
+      // L 对5：同城配对（先 pending_send 验证不误报轮空，后转 sent 验证 LD 接口拒绝同城）
+      { sessionId: "zzt-l-m4", name: `${P}埃男四`, wechat: "zzt_l_m4_wx", phone: "13897000027", gender: "男", birthYear: 1997, city: "北京", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      { sessionId: "zzt-l-w4", name: `${P}埃女四`, wechat: "zzt_l_w4_wx", phone: "13897000028", gender: "女", birthYear: 1998, city: "北京", datePrefs: lDprefs, simDate: friL, consentAt: new Date() },
+      // L 对6：异地 + 模拟周六 + 双方都没表态 → 自动视为不交换（declined）
+      { sessionId: "zzt-l-m5", name: `${P}埃男五`, wechat: "zzt_l_m5_wx", phone: "13897000029", gender: "男", birthYear: 1997, city: "上海", acceptDistance: "接受", datePrefs: lDprefs, simDate: satL, consentAt: new Date() },
+      { sessionId: "zzt-l-w5", name: `${P}埃女五`, wechat: "zzt_l_w5_wx", phone: "13897000030", gender: "女", birthYear: 1998, city: "北京", acceptDistance: "接受", datePrefs: lDprefs, simDate: satL, consentAt: new Date() },
+    ]);
+    const lProfs = await db.select().from(schema.profiles).where(inArray(schema.profiles.sessionId, ["zzt-l-m1", "zzt-l-w1", "zzt-l-m2", "zzt-l-w2", "zzt-l-m3", "zzt-l-w3", "zzt-l-m4", "zzt-l-w4", "zzt-l-m5", "zzt-l-w5"]));
+    const lid: Record<string, number> = Object.fromEntries(lProfs.map((p) => [p.sessionId, p.id]));
+    const lprof = (sid: string) => lProfs.find((p) => p.sessionId === sid)!;
+    const lp1 = await db.insert(schema.matches).values({ weekKey: week, manProfileId: lid["zzt-l-m1"], womanProfileId: lid["zzt-l-w1"], state: "sent", reason: `${P}异地对1` });
+    const lp1id = Number(lp1[0].insertId);
+    const lp2 = await db.insert(schema.matches).values({ weekKey: week, manProfileId: lid["zzt-l-m2"], womanProfileId: lid["zzt-l-w2"], state: "sent", reason: `${P}异地对2` });
+    const lp2id = Number(lp2[0].insertId);
+    const lp4 = await db.insert(schema.matches).values({ weekKey: week, manProfileId: lid["zzt-l-m4"], womanProfileId: lid["zzt-l-w4"], state: "pending_send", reason: `${P}同城待发送` });
+    const lp4id = Number(lp4[0].insertId);
+    const lp5 = await db.insert(schema.matches).values({ weekKey: week, manProfileId: lid["zzt-l-m5"], womanProfileId: lid["zzt-l-w5"], state: "sent", reason: `${P}异地对6` });
+    const lp5id = Number(lp5[0].insertId);
+
+    // L1 异地判定（纯函数）：不同城+双方开放才算；同城/一方拒绝/缺城市都不算
+    assert("L1 异地判定边界", webMemberLib.isLongDistancePair(lprof("zzt-l-m1"), lprof("zzt-l-w1")) === true
+      && webMemberLib.isLongDistancePair(lprof("zzt-l-m4"), lprof("zzt-l-w4")) === false
+      && webMemberLib.isLongDistancePair({ city: "上海", acceptDistance: "不接受" }, lprof("zzt-l-w1")) === false
+      && webMemberLib.isLongDistancePair({ city: null, acceptDistance: "接受" }, lprof("zzt-l-w1")) === false);
+
+    // L2 周五提醒：异地配对收到的是「要不要交换微信」版本
+    await notifyLib.runDailyTriggers(lprof("zzt-l-m1"));
+    const friMsg = await db.select().from(schema.webMessages).where(andL(eq(schema.webMessages.fromProfileId, lid["zzt-l-m1"]), eq(schema.webMessages.tag, "fri-confirm")));
+    assert("L2 异地配对的周五提醒是换微信版本", friMsg.length === 1 && (friMsg[0].content ?? "").includes("交换微信"), friMsg[0]?.content?.slice(0, 30));
+
+    // L3 noteHistory：异地配对带 longDistance 标记
+    const histLd = await webMemberLib.noteHistory(lprof("zzt-l-m1"));
+    assert("L3 异地配对 noteHistory 标记 longDistance", histLd.match?.longDistance === true && histLd.match.wechatExchanged === false);
+
+    // L4 轮空通知：本周配对已发放（对1对2均 sent），参加了却没有配对行的人 → true
+    const histUnmatched = await webMemberLib.noteHistory(lprof("zzt-l-m3"));
+    assert("L4 参加者轮空 → unmatchedNotice=true", histUnmatched.match === null && histUnmatched.unmatchedNotice === true);
+
+    // L5 未参加者 → 不显示轮空通知
+    const histAbsent = await webMemberLib.noteHistory(lprof("zzt-l-w3"));
+    assert("L5 未参加者 → unmatchedNotice=false", histAbsent.match === null && histAbsent.unmatchedNotice === false);
+
+    // L6 有 pending_send 配对（待管理员确认）的参加者不算轮空
+    const histPending = await webMemberLib.noteHistory(lprof("zzt-l-m4"));
+    assert("L6 待发送配对不算轮空", histPending.match === null && histPending.unmatchedNotice === false);
+
+    // L7 换微信：一方表态后不能泄露任何联系方式
+    const ex1 = await webMemberLib.exchangeWechat(lprof("zzt-l-m1"), true);
+    const afterOne = await db.select().from(schema.matches).where(eq(schema.matches.id, lp1id));
+    const leakAfterOne = await db.select().from(schema.webMessages).where(andL(eq(schema.webMessages.fromProfileId, lid["zzt-l-w1"]), eq(schema.webMessages.notify, 1)));
+    assert("L7 单方愿意 → 未交换，且对方信箱没有微信号", ex1.ok === true && ex1.exchanged === false && afterOne[0].wechatManReply === "yes" && !leakAfterOne.some((m) => (m.content ?? "").includes("微信号是")), ex1.ok ? "" : ex1.error);
+
+    // L8 双方都愿意 → 丘比特把微信号分别发给对方，配对进入 confirmed
+    const ex2 = await webMemberLib.exchangeWechat(lprof("zzt-l-w1"), true);
+    const afterBoth = await db.select().from(schema.matches).where(eq(schema.matches.id, lp1id));
+    const manInbox = await db.select().from(schema.webMessages).where(andL(eq(schema.webMessages.fromProfileId, lid["zzt-l-m1"]), eq(schema.webMessages.notify, 1)));
+    const womanInbox = await db.select().from(schema.webMessages).where(andL(eq(schema.webMessages.fromProfileId, lid["zzt-l-w1"]), eq(schema.webMessages.notify, 1)));
+    assert("L8 双方愿意 → 互发微信号 + confirmed", ex2.ok === true && ex2.exchanged === true && afterBoth[0].state === "confirmed" && afterBoth[0].wechatExchangedAt !== null
+      && manInbox.some((m) => (m.content ?? "").includes("zzt_l_w1_wx"))
+      && womanInbox.some((m) => (m.content ?? "").includes("zzt_l_m1_wx")),
+      ex2.ok ? "" : ex2.error);
+
+    // L9 异地配对走完换微信后，约时间地点接口兜底拒绝
+    const ldOpts = await invitesLib.dateOptions(lprof("zzt-l-m1"));
+    assert("L9 异地配对不能走选时间地点流程", ldOpts.ok === false && ldOpts.error.includes("微信"), ldOpts.ok ? "" : ldOpts.error);
+
+    // L10 任一方不愿意 → declined，双方信箱都不出现微信号
+    const exNo = await webMemberLib.exchangeWechat(lprof("zzt-l-m2"), false);
+    const afterNo = await db.select().from(schema.matches).where(eq(schema.matches.id, lp2id));
+    const w2Inbox = await db.select().from(schema.webMessages).where(andL(eq(schema.webMessages.fromProfileId, lid["zzt-l-w2"]), eq(schema.webMessages.notify, 1)));
+    assert("L10 一方不愿意 → declined 且不泄露", exNo.ok === true && afterNo[0].state === "declined" && !w2Inbox.some((m) => (m.content ?? "").includes("微信号是")), exNo.ok ? "" : exNo.error);
+
+    // L11 同城配对调换微信接口 → 拒绝
+    await db.update(schema.matches).set({ state: "sent" }).where(eq(schema.matches.id, lp4id));
+    const exCity = await webMemberLib.exchangeWechat(lprof("zzt-l-m4"), true);
+    assert("L11 同城配对不能交换微信（应走正常约会流程）", exCity.ok === false && (exCity.error ?? "").includes("同一城市"), exCity.ok ? "" : exCity.error);
+
+    // L11b 同城配对的周五提醒仍是「要不要见面」版本（回归）
+    await notifyLib.runDailyTriggers(lprof("zzt-l-m4"));
+    const friMsgSameCity = await db.select().from(schema.webMessages).where(andL(eq(schema.webMessages.fromProfileId, lid["zzt-l-m4"]), eq(schema.webMessages.tag, "fri-confirm")));
+    assert("L11b 同城配对周五提醒文案不变", friMsgSameCity.length === 1 && (friMsgSameCity[0].content ?? "").includes("想和 TA 见面吗"), friMsgSameCity[0]?.content?.slice(0, 30));
+
+    // L12 周末自动不交换：模拟周六、双方都没表态 → declined（且考虑换微信表态，不能误伤）
+    const autoDeclined = await webMemberLib.myActiveMatch(lprof("zzt-l-m5"));
+    const lp5row = await db.select().from(schema.matches).where(eq(schema.matches.id, lp5id));
+    assert("L12 周末未表态自动视为不交换", autoDeclined?.state === "declined" && lp5row[0].state === "declined");
+
+    // L13 后台消息查看：纸条/对话/通知三类都在，分类与双方姓名正确
+    const msgsAll = await call("adminMessages", { kind: "all", limit: 500 }, undefined, adminAuth);
+    const noteRow = (msgsAll.ok ? msgsAll.data : []).find((m: { content: string }) => m.content === "你好呀，周末见？") as { category: string; fromName: string; toName: string } | undefined;
+    const notifyRow = (msgsAll.ok ? msgsAll.data : []).find((m: { content: string }) => m.content.includes("微信号是：zzt_l_w1_wx")) as { category: string; toName: string } | undefined;
+    assert("L13 后台能看到纸条与系统通知（分类+姓名）", msgsAll.ok && noteRow?.category === "note" && noteRow.fromName === `${P}甲` && notifyRow?.category === "notify" && notifyRow.toName === `${P}埃男一`,
+      msgsAll.ok ? `note=${noteRow?.category}/${noteRow?.fromName} notify=${notifyRow?.category}` : `${msgsAll.code} ${msgsAll.message}`);
+    const msgsNoteOnly = await call("adminMessages", { kind: "note", limit: 500 }, undefined, adminAuth);
+    assert("L14 类别筛选：kind=note 只返回纸条", msgsNoteOnly.ok && msgsNoteOnly.data.length > 0 && msgsNoteOnly.data.every((m: { category: string }) => m.category === "note"));
+    const msgsByUser = await call("adminMessages", { kind: "all", profileId: lid["zzt-l-m1"], limit: 500 }, undefined, adminAuth);
+    assert("L15 按用户筛选：只含与该用户相关的消息", msgsByUser.ok && msgsByUser.data.length > 0 && msgsByUser.data.every((m: { fromName: string; toName: string }) => m.fromName === `${P}埃男一` || m.toName === `${P}埃男一`));
+    const msgsNoAuth = await call("adminMessages", { kind: "all" });
+    assert("L16 未登录管理员 → UNAUTHORIZED", !msgsNoAuth.ok && msgsNoAuth.code === "UNAUTHORIZED");
+
     // ============ 收尾 ============
     console.log("\n============================");
     console.log(`${passed} 通过, ${failed} 失败`);

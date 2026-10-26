@@ -5,6 +5,7 @@ import MeGate, { MeIndex } from './pages/me/MeGate'
 import MeMatch from './pages/me/MeMatch'
 import MeChat from './pages/me/MeChat'
 import MeDate from './pages/me/MeDate'
+import MeProfile from './pages/me/MeProfile'
 import MePersona from './pages/me/MePersona'
 import MePassword from './pages/me/MePassword'
 import Stats from './pages/Stats'
@@ -18,6 +19,7 @@ import AdminMerchant from './pages/admin/AdminMerchant'
 import AdminFeedback from './pages/admin/AdminFeedback'
 import AdminOps from './pages/admin/AdminOps'
 import AdminVisit from './pages/admin/AdminVisit'
+import AdminMessages from './pages/admin/AdminMessages'
 import Privacy from './pages/Privacy'
 import { VisitTracker } from './components/VisitTracker'
 
@@ -29,12 +31,13 @@ export default function App() {
         <Route path="/" element={<Landing />} />
         {/* 爱情人格测试（51 题完整流程） */}
         <Route path="/quiz" element={<Home />} />
-        {/* /me：登录门禁 + 五个子 tab 各占一条路由（非 beta 用户为旧版单页） */}
+        {/* /me：登录门禁 + 六个子 tab 各占一条路由（非 beta 用户为旧版单页） */}
         <Route path="/me" element={<MeGate />}>
           <Route index element={<MeIndex />} />
           <Route path="match" element={<MeMatch />} />
           <Route path="chat" element={<MeChat />} />
           <Route path="date" element={<MeDate />} />
+          <Route path="profile" element={<MeProfile />} />
           <Route path="persona" element={<MePersona />} />
           <Route path="password" element={<MePassword />} />
         </Route>
@@ -51,6 +54,7 @@ export default function App() {
           <Route path="feedback" element={<AdminFeedback />} />
           <Route path="ops" element={<AdminOps />} />
           <Route path="visits" element={<AdminVisit />} />
+          <Route path="messages" element={<AdminMessages />} />
         </Route>
         <Route path="/privacy" element={<Privacy />} />
       </Routes>

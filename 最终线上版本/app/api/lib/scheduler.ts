@@ -16,6 +16,7 @@ import {
   botUserByProfileId,
 } from "./botStore";
 import { isoWeekKey } from "./enroll";
+import { manualLocks } from "./reconcile";
 import { getDb, ensureTable } from "../queries/connection";
 import { matches } from "../../db/schema";
 import { sendWecomText } from "./wecom";
@@ -40,10 +41,24 @@ export async function runWeeklyMatching(weekKey: string) {
   for (const r of quizRows) bySession.set(r.sessionId, r.typeCode);
 
   // 资料未补全（快速注册先留空 birthYear/city）的用户不参与匹配；
-  // 未在 /me 打开「参加本周约会」开关的用户也不参与（开关按周生效）
+  // 未在 /me 打开「参加本周约会」开关的用户也不参与（开关按周生效）；
+  // 手动匹配（match_pairs）的用户具有最高优先级、视为已匹配完毕，自动匹配不再介入；
+  // 本周已有配对行（如 AI 匹配已进待确认队列）的用户同样不再重复生成
+  const manual = await manualLocks(weekKey);
+  const existing = await matchesOfWeek(weekKey);
+  const alreadyMatched = new Set<number>();
+  for (const m of existing) {
+    if (m.state === "cancelled") continue;
+    alreadyMatched.add(m.manProfileId);
+    alreadyMatched.add(m.womanProfileId);
+  }
   const complete = poolWithProfiles.filter(
     ({ profile }) =>
-      profile.birthYear != null && profile.city && participatesThisWeek(profile.datePrefs, weekKey),
+      profile.birthYear != null &&
+      profile.city &&
+      participatesThisWeek(profile.datePrefs, weekKey) &&
+      !manual.ids.has(profile.id) &&
+      !alreadyMatched.has(profile.id),
   );
   const users: PoolUser[] = complete.map(({ pool, profile }) => ({
     profileId: profile.id,
@@ -115,9 +130,9 @@ export async function closeConfirmations(weekKey: string) {
   return { cancelled: open.length, dating: confirmed.length };
 }
 
-/** 周一回访：向已约会的双方发回访问卷 */
+/** 周一回访：向已约会的双方发回访问卷（含被轮空的对——很多对线下自行见了面，同样需要回访入口） */
 export async function startFeedback(weekKey: string) {
-  const dating = await matchesOfWeek(weekKey, ["dating"]);
+  const dating = await matchesOfWeek(weekKey, ["dating", "confirmed", "cancelled"]);
   let sent = 0;
   for (const m of dating) {
     for (const pid of [m.manProfileId, m.womanProfileId]) {

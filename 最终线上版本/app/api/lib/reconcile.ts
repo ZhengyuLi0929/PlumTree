@@ -7,6 +7,35 @@ import { matchPairs, matches, profiles } from "../../db/schema";
 import { ensureTable, getDb } from "../queries/connection";
 import { isoWeekKey } from "./enroll";
 
+/** 本周手动配对锁：match_pairs 涉及的用户具有最高优先级、视为「已匹配完毕」。
+ *  AI 匹配与周三自动匹配都不得再介入这些人；他们已生成的配对行也不得被 AI 覆盖。
+ *  返回 ids（涉及的 profileId 集合）与 keys（"男id:女id" 组合集合）。 */
+export async function manualLocks(weekKey = isoWeekKey()): Promise<{ ids: Set<number>; keys: Set<string> }> {
+  await ensureTable();
+  const db = getDb();
+  const pairRows = await db.select().from(matchPairs).where(eq(matchPairs.weekKey, weekKey));
+  const ids = new Set<number>();
+  const keys = new Set<string>();
+  if (pairRows.length === 0) return { ids, keys };
+  const profRows = await db.select().from(profiles);
+  const latest = new Map<string, (typeof profRows)[number]>();
+  for (const p of profRows) {
+    const prev = latest.get(p.sessionId);
+    if (!prev || p.id > prev.id) latest.set(p.sessionId, p);
+  }
+  for (const pair of pairRows) {
+    const left = latest.get(pair.leftSession);
+    const right = latest.get(pair.rightSession);
+    if (!left || !right) continue;
+    ids.add(left.id);
+    ids.add(right.id);
+    const man = left.gender === "男" ? left : right.gender === "男" ? right : null;
+    const woman = left.gender === "女" ? left : right.gender === "女" ? right : null;
+    if (man && woman) keys.add(`${man.id}:${woman.id}`);
+  }
+  return { ids, keys };
+}
+
 export async function reconcileManualPairs(weekKey = isoWeekKey()): Promise<{ repaired: number }> {
   await ensureTable();
   const db = getDb();

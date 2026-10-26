@@ -19,7 +19,15 @@ const trpcClient = trpc.createClient({
       transformer: superjson,
       headers() {
         const token = sessionStorage.getItem("adminToken");
-        return token ? { authorization: `Bearer ${token}` } : {};
+        // 时间模拟严格跟随「灰度链接」本身：只有当前 URL 带 ?beta=1 才带 x-tz-sim 头。
+        // （不能看 sessionStorage——同一标签页里它不会随登出/换链接消失，会把模拟状态
+        //  泄漏到正式链接。）/me 内部各 tab 跳转都会保留 ?beta=1，灰度会话不受影响；
+        // 正式链接（无 beta 参数或 ?beta=0）一律不带这个头，服务端把 sim_date 当不存在。
+        const sim = new URLSearchParams(window.location.search).get("beta") === "1" || import.meta.env.DEV;
+        return {
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(sim ? { "x-tz-sim": "1" } : {}),
+        };
       },
       fetch(input, init) {
         return globalThis.fetch(input, {

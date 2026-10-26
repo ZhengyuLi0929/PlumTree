@@ -1,5 +1,5 @@
 // /me 各 tab 共享的基础组件与类型（从原 Me.tsx 拆出，逻辑零改动）
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { trpcErrorMessage } from "@/lib/errors";
@@ -46,6 +46,8 @@ export type MeData = {
   };
   quiz: { typeCode: string; gender: string; answers: Record<string, number>; rankings: Record<string, string[]>; timings: Record<string, number> } | null;
   photos: Photo[];
+  /** 和丘比特聊天沉淀下来的事实：preferences = 择偶需求（含本人确认过的 summary），feedback = 见面/回访记录 */
+  chatFacts?: { preferences?: Record<string, unknown>; feedback?: string[] };
 };
 
 export function Shell({ children }: { children: React.ReactNode }) {
@@ -168,6 +170,124 @@ export function Toast({ msg }: { msg: string }) {
       style={{ background: "#121212", color: "#F3ECD2", boxShadow: "0 8px 24px rgba(18,18,18,0.25)" }}
     >
       {msg}
+    </div>
+  );
+}
+
+/* ---------- 消息时间戳（小纸条 / 丘比特对话共用） ---------- */
+/** 「周五 18:30」；超过一周则「10月3日 18:30」。createdAt 容忍 string | Date。 */
+export function fmtMsgTime(v: string | Date | null | undefined): string {
+  if (!v) return "";
+  const d = v instanceof Date ? v : new Date(v);
+  if (Number.isNaN(d.getTime())) return "";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const hm = `${hh}:${mm}`;
+  // 只有「同一日历周」（周一起算）才显示周几，避免跨周的消息（如上周二的提醒）被误读成今天
+  const weekStart = (x: Date) => {
+    const day = new Date(x.getFullYear(), x.getMonth(), x.getDate());
+    return day.getTime() - ((day.getDay() + 6) % 7) * 24 * 3600 * 1000;
+  };
+  if (weekStart(d) === weekStart(new Date())) {
+    return `${["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()]} ${hm}`;
+  }
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+
+/* ---------- 具体时间滚动轮盘（限定在所选时段内，整点/半点） ---------- */
+/** 时段标签 → 可选时间列表：「周六晚饭时间（17以后）」→ 17:00…23:30；解析不出 → null */
+export function specificTimeOptions(slot: string | null | undefined): string[] | null {
+  if (!slot) return null;
+  const range = slot.match(/(\d{1,2})\s*-\s*(\d{1,2})/);
+  const open = slot.match(/(\d{1,2})\s*点?\s*以后/);
+  let start: number, end: number;
+  if (range) {
+    start = Number(range[1]);
+    end = Number(range[2]);
+  } else if (open) {
+    start = Number(open[1]);
+    end = 24;
+  } else {
+    return null;
+  }
+  const out: string[] = [];
+  for (let t = start; t < end; t += 0.5) {
+    const h = Math.floor(t);
+    out.push(`${String(h).padStart(2, "0")}:${t % 1 === 0 ? "00" : "30"}`);
+  }
+  return out;
+}
+
+const WHEEL_ITEM_H = 40;
+const WHEEL_VISIBLE = 5;
+
+/** 竖向滑动轮盘：scroll-snap 吸附，居中项即选中项；点某一项也会滚过去选中 */
+export function TimeWheel({ options, value, onChange }: { options: string[]; value: string; onChange: (v: string) => void }) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scrollToValue = (v: string, smooth = true) => {
+    const idx = options.indexOf(v);
+    const el = listRef.current;
+    if (idx < 0 || !el) return;
+    el.scrollTo({ top: idx * WHEEL_ITEM_H, behavior: smooth ? "smooth" : "auto" });
+  };
+
+  // 选中值变化（含首次出现）时把该项滚到正中
+  useEffect(() => {
+    scrollToValue(value, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, options.join(",")]);
+
+  const onScroll = () => {
+    if (scrollTimer.current) clearTimeout(scrollTimer.current);
+    // 滚动停稳后再定选中项，避免手指滑动途中疯狂触发
+    scrollTimer.current = setTimeout(() => {
+      const el = listRef.current;
+      if (!el) return;
+      const idx = Math.round(el.scrollTop / WHEEL_ITEM_H);
+      const v = options[Math.max(0, Math.min(options.length - 1, idx))];
+      if (v && v !== value) onChange(v);
+    }, 90);
+  };
+
+  const pad = ((WHEEL_VISIBLE - 1) / 2) * WHEEL_ITEM_H;
+  return (
+    <div className="relative rounded-2xl overflow-hidden" style={{ background: "#FFFDF6", border: "2px solid #E8DCC0" }}>
+      {/* 正中选中行的高亮带：半透明衬底，绝不挡住文字 */}
+      <div
+        className="absolute left-1.5 right-1.5 rounded-xl pointer-events-none"
+        style={{ top: pad, height: WHEEL_ITEM_H, background: "rgba(249,112,40,0.10)", border: "2px solid rgba(249,112,40,0.55)" }}
+      />
+      {/* 上下渐隐遮罩：滚轮纵深感，半透明不糊字 */}
+      <div className="absolute top-0 left-0 right-0 pointer-events-none" style={{ height: pad, background: "linear-gradient(rgba(255,253,246,0.95), rgba(255,253,246,0))" }} />
+      <div className="absolute bottom-0 left-0 right-0 pointer-events-none" style={{ height: pad, background: "linear-gradient(rgba(255,253,246,0), rgba(255,253,246,0.95))" }} />
+      <div
+        ref={listRef}
+        onScroll={onScroll}
+        className="relative overflow-y-auto"
+        style={{ height: WHEEL_ITEM_H * WHEEL_VISIBLE, scrollSnapType: "y mandatory", scrollbarWidth: "none" }}
+      >
+        <div style={{ height: pad }} />
+        {options.map((t) => (
+          <button
+            key={t}
+            type="button"
+            onClick={() => { onChange(t); scrollToValue(t); }}
+            className="w-full font-display transition-all"
+            style={{
+              height: WHEEL_ITEM_H,
+              scrollSnapAlign: "center",
+              color: t === value ? "#F97028" : "#A3988A",
+              fontSize: t === value ? "1.25rem" : "0.95rem",
+              fontWeight: t === value ? 700 : 400,
+            }}
+          >
+            {t}
+          </button>
+        ))}
+        <div style={{ height: pad }} />
+      </div>
     </div>
   );
 }
@@ -562,8 +682,12 @@ export function ChangePasswordCard() {
 const DATE_LOCATIONS = [
   "国贸/CBD", "三里屯/亮马桥", "五道口/中关村", "什刹海/白塔寺/五道营", "五棵松",
 ];
-const DATE_ACTIVITIES = ["一起吃顿饭", "喝杯下午茶", "一起做手工（轧染/画画/拼豆/烘焙）"];
-const DATE_TIMES = ["周六上午", "周六下午", "周六晚上", "周日上午", "周日下午", "周日晚上"];
+const DATE_ACTIVITIES = ["一起吃顿饭", "喝杯下午茶", "一起做手工（扎染/画画/拼豆/烘焙）"];
+// 时间段：周六、周日各四档，共八个选项；具体几点钟由匹配成功的两人自行商定
+const DATE_TIMES = [
+  "周六上午（9-11）", "周六午饭时间（11-15）", "周六下午（15-17）", "周六晚饭时间（17以后）",
+  "周日上午（9-11）", "周日午饭时间（11-15）", "周日下午（15-17）", "周日晚饭时间（17以后）",
+];
 const ALL_OPT = "全部选择";
 const MORE_OPT = "更多偏好（请填写）";
 
@@ -670,7 +794,8 @@ export function DatePrefsCard({ raw, participate: initialParticipate, preview }:
   const [participate, setParticipate] = useState(initialParticipate);
   const [locations, setLocations] = useState<string[]>(parsed.locations ?? []);
   const [activities, setActivities] = useState<string[]>(parsed.activities ?? []);
-  const [times, setTimes] = useState<string[]>(parsed.times ?? []);
+  // 时间段选项换成「周六/周日×四档」后，旧存档里的过时标签直接丢弃，避免和别人的新标签永远没有交集
+  const [times, setTimes] = useState<string[]>((parsed.times ?? []).filter((t) => DATE_TIMES.includes(t)));
   const [customLocation, setCustomLocation] = useState(parsed.customLocation ?? "");
   const [customActivity, setCustomActivity] = useState(parsed.customActivity ?? "");
   const [err, setErr] = useState("");
@@ -760,7 +885,7 @@ export function DatePrefsCard({ raw, participate: initialParticipate, preview }:
           onChange={(v, c) => { setActivities(v); setCustomActivity(c); }}
         />
         <MultiSelect
-          label="倾向的约会时间（可多选）"
+          label="倾向的约会时间（可多选；确定见面后，从两人都有空的时段里定具体时间）"
           options={DATE_TIMES}
           values={times}
           custom=""
@@ -777,6 +902,82 @@ export function DatePrefsCard({ raw, participate: initialParticipate, preview }:
       >
         {save.isPending || previewSave.isPending ? "保存中…" : "保存本周倾向"}
       </button>
+      <Toast msg={toast} />
+    </div>
+  );
+}
+
+/* ---------- 我的择偶需求（读丘比特对话沉淀的 chat_facts.preferences；可编辑，只用于后台匹配） ---------- */
+/** 把结构化的择偶需求渲染成一段可读文本；本人保存过的 summary 优先。 */
+export function prefsToText(pref: Record<string, unknown> | undefined): string {
+  if (!pref) return "";
+  if (typeof pref.summary === "string" && pref.summary.trim()) return pref.summary.trim();
+  const arr = (v: unknown) => (Array.isArray(v) ? v.map(String).filter(Boolean) : []);
+  const parts: string[] = [];
+  const ageMin = typeof pref.ageMin === "number" ? pref.ageMin : null;
+  const ageMax = typeof pref.ageMax === "number" ? pref.ageMax : null;
+  if (ageMin !== null || ageMax !== null) parts.push(`希望对方年龄 ${ageMin ?? "不限"}–${ageMax ?? "不限"}`);
+  if (typeof pref.heightMin === "number") parts.push(`身高 ≥${pref.heightMin}cm`);
+  if (arr(pref.regions).length) parts.push(`希望对方在：${arr(pref.regions).join("、")}`);
+  if (arr(pref.personality).length) parts.push(`喜欢的特质：${arr(pref.personality).join("、")}`);
+  if (arr(pref.dealbreakers).length) parts.push(`不接受：${arr(pref.dealbreakers).join("、")}`);
+  if (typeof pref.longTermGoal === "string" && pref.longTermGoal.trim()) parts.push(pref.longTermGoal.trim());
+  if (typeof pref.notes === "string" && pref.notes.trim()) parts.push(pref.notes.trim());
+  return parts.join("；");
+}
+
+export function MateNeedsCard({ facts, preview }: { facts: MeData["chatFacts"]; preview: boolean }) {
+  const utils = trpc.useUtils();
+  const save = trpc.responses.memberSavePreferences.useMutation();
+  const [text, setText] = useState(prefsToText(facts?.preferences));
+  const [err, setErr] = useState("");
+  const [toast, setToast] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flash = (msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 2500);
+  };
+
+  const submit = () => {
+    setErr("");
+    if (preview) return flash("预览模式，仅供查看，不会保存");
+    save.mutate(
+      { text: text.trim() },
+      {
+        onSuccess: () => { void utils.responses.memberMe.invalidate(); flash("已保存，本周匹配会参考它"); },
+        onError: (e) => setErr(trpcErrorMessage(e, "保存失败")),
+      },
+    );
+  };
+
+  return (
+    <div className="rounded-3xl p-6 mb-4" style={{ background: "#FFFDF6" }}>
+      <h2 className="font-display text-lg mb-1" style={{ color: "#121212" }}>我的择偶需求</h2>
+      <p className="text-xs mb-4 leading-relaxed" style={{ color: "#a3988a" }}>
+        这是丘比特从你们的聊天里（「我的信箱」）记下的、个人资料里没写明的择偶诉求。
+        你可以直接修改补充；<span className="font-semibold" style={{ color: "#F97028" }}>只用于后台帮你挑更合适的人，不会给对方看</span>。
+      </p>
+      <textarea
+        rows={4}
+        maxLength={500}
+        className="w-full px-4 py-3 rounded-xl text-sm outline-none mb-3 leading-relaxed"
+        style={{ background: "#F3ECD2", color: "#121212", resize: "none" }}
+        placeholder="还没有记录。去「我的信箱」和丘比特聊聊你的理想型、雷区、地域要求…它会记在这里；也可以直接在这里写。"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
+      {err && <p className="text-sm mb-2" style={{ color: "#9a3412" }}>{err}</p>}
+      <button
+        type="button"
+        onClick={submit}
+        disabled={save.isPending}
+        className="w-full font-display text-base py-3 rounded-full disabled:opacity-50"
+        style={{ background: "#F97028", color: "#FFFDF6" }}
+      >
+        {save.isPending ? "保存中…" : "保存择偶需求"}
+      </button>
+      <p className="text-xs mt-2" style={{ color: "#a3988a" }}>清空保存即恢复为只看丘比特自动整理的内容。</p>
       <Toast msg={toast} />
     </div>
   );

@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { and, desc, eq, or } from "drizzle-orm";
+import { and, desc, eq, isNull, or } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { createRouter, publicQuery } from "./middleware";
 import { ensureTable, getDb, hasDatabase } from "./queries/connection";
-import { responses, responsesV2, responsesV3, profiles, matchPairs, visits, matches, matchPool, merchants, redemptions, botUsers } from "../db/schema";
+import { responses, responsesV2, responsesV3, profiles, matchPairs, visits, matches, matchPool, merchants, redemptions, botUsers, webMessages } from "../db/schema";
 import { logAudit } from "./lib/audit";
 import { setPoolState } from "./lib/botStore";
 import { addPhoto, listPhotos, removePhoto } from "./lib/photos";
@@ -131,6 +131,13 @@ async function previewMember() {
           datePrefs: saved.datePrefs,
         } as typeof base.profile; // 可空列落到预览档案，前端已判空
         (base.profile as { participate?: boolean }).participate = participatesThisWeek(saved.datePrefs);
+        if (saved.chatFacts) {
+          try {
+            base.chatFacts = JSON.parse(saved.chatFacts) as typeof base.chatFacts;
+          } catch {
+            /* 预览档案的 chat_facts 坏了就用假数据 */
+          }
+        }
       }
     }
   } catch {
@@ -159,6 +166,10 @@ async function requireMemberProfile(req: Request) {
   const people = await db.select().from(profiles).where(eq(profiles.phone, phone));
   const profile = people.sort((a, b) => b.id - a.id)[0];
   if (!profile) fail("NOT_FOUND", "没有找到这个手机号的报名资料");
+  // 时间模拟是测试环境（staging / 本地开发）专属能力，生产环境一律禁用：
+  // 即使账号残留 sim_date、即使带着 beta=1 灰度链接和 x-tz-sim 头，正式环境也按真实时间走。
+  const simAllowed = process.env.TZ_ENV === "staging" || !env.isProduction;
+  if (!simAllowed || req.headers.get("x-tz-sim") !== "1") profile.simDate = null;
   return profile;
 }
 
@@ -723,7 +734,7 @@ export const responseRouter = createRouter({
         participate: z.boolean(),
         locations: z.array(z.string().max(32)).max(17),
         activities: z.array(z.string().max(32)).max(5),
-        times: z.array(z.string().max(16)).max(6),
+        times: z.array(z.string().max(20)).max(8),
         customLocation: z.string().trim().max(100).optional(),
         customActivity: z.string().trim().max(100).optional(),
       }),
@@ -741,6 +752,29 @@ export const responseRouter = createRouter({
         .update(profiles)
         .set({ datePrefs: JSON.stringify({ ...input, weekKey: isoWeekKey() }) })
         .where(eq(profiles.id, profile.id));
+      return { ok: true };
+    }),
+
+  /** 保存「我的择偶需求」：本人确认/修改后的文本存进 chat_facts.preferences.summary，
+      丘比特继续聊天时沉淀的结构化字段保留；匹配时 summary 优先（见 chatFactsForMatching）。 */
+  memberSavePreferences: publicQuery
+    .input(z.object({ text: z.string().trim().max(500) }))
+    .mutation(async ({ input, ctx }) => {
+      const profile = await requireMemberProfile(ctx.req);
+      let facts: Record<string, unknown> = {};
+      try {
+        facts = profile.chatFacts ? (JSON.parse(profile.chatFacts) as Record<string, unknown>) : {};
+      } catch {
+        facts = {};
+      }
+      const prefs = (facts.preferences && typeof facts.preferences === "object" && !Array.isArray(facts.preferences)
+        ? { ...(facts.preferences as Record<string, unknown>) }
+        : {}) as Record<string, unknown>;
+      if (input.text) prefs.summary = input.text;
+      else delete prefs.summary;
+      facts.preferences = prefs;
+      facts.updatedAt = new Date().toISOString();
+      await getDb().update(profiles).set({ chatFacts: JSON.stringify(facts) }).where(eq(profiles.id, profile.id));
       return { ok: true };
     }),
 
@@ -773,7 +807,7 @@ export const responseRouter = createRouter({
             participate: z.boolean().optional(),
             locations: z.array(z.string().max(32)).max(17),
             activities: z.array(z.string().max(32)).max(5),
-            times: z.array(z.string().max(16)).max(6),
+            times: z.array(z.string().max(20)).max(8),
             customLocation: z.string().trim().max(100).optional(),
             customActivity: z.string().trim().max(100).optional(),
           })
@@ -859,34 +893,41 @@ export const responseRouter = createRouter({
       return { ok: true, stored: true };
     }),
 
-  visitStats: publicQuery.query(async ({ ctx }) => {
+  /** 访问统计：range = 7 / 30 / 90 / all（默认 all，从有数据的第一天起到今天） */
+  visitStats: publicQuery
+    .input(z.object({ range: z.enum(["7", "30", "90", "all"]).optional() }).optional())
+    .query(async ({ input, ctx }) => {
     await requireAdmin(ctx.req);
     await ensureTable();
     const rows = await getDb().select().from(visits);
     const today = cstDayKey();
-    const cutoff = shiftDayKey(today, -29);
+    const range = input?.range ?? "all";
 
-    const byDay = new Map<string, number>();
+    const byDayAll = new Map<string, number>();
     const bySource = new Map<string, number>();
     let total = 0;
     let todayCount = 0;
+    let firstDay: string | null = null;
     for (const row of rows) {
       const dayKey = String(row.dayKey).slice(0, 10);
       total += 1;
       if (dayKey === today) todayCount += 1;
-      if (dayKey >= cutoff && dayKey <= today) byDay.set(dayKey, (byDay.get(dayKey) ?? 0) + 1);
+      if (!firstDay || dayKey < firstDay) firstDay = dayKey;
+      byDayAll.set(dayKey, (byDayAll.get(dayKey) ?? 0) + 1);
       bySource.set(row.source, (bySource.get(row.source) ?? 0) + 1);
     }
 
+    // 起点：all = 有数据的第一天；否则往前推 N-1 天。终点永远是今天。
+    const startDay = range === "all" ? (firstDay ?? today) : shiftDayKey(today, -(Number(range) - 1));
     const days: { day: string; count: number }[] = [];
-    for (let i = 29; i >= 0; i--) {
-      const key = shiftDayKey(today, -i);
-      days.push({ day: key, count: byDay.get(key) ?? 0 });
+    for (let d = startDay; d <= today; d = shiftDayKey(d, 1)) {
+      days.push({ day: d, count: byDayAll.get(d) ?? 0 });
     }
 
     return {
       today: todayCount,
       total,
+      firstDay,
       days,
       sources: [...bySource.entries()]
         .map(([source, count]) => ({ source, count }))
@@ -1029,7 +1070,32 @@ export const responseRouter = createRouter({
       await requireAdmin(ctx.req);
       await ensureTable();
       const db = getDb();
+      const [pair] = await db.select().from(matchPairs).where(eq(matchPairs.id, input.id));
       await db.delete(matchPairs).where(eq(matchPairs.id, input.id));
+      // 同步清掉 matches 里尚未发送的对应配对行：手动配对解除后两人回到本周匹配池
+      if (pair) {
+        const weekKey = isoWeekKey();
+        const profRows = await db.select().from(profiles);
+        const latest = new Map<string, (typeof profRows)[number]>();
+        for (const p of profRows) {
+          const prev = latest.get(p.sessionId);
+          if (!prev || p.id > prev.id) latest.set(p.sessionId, p);
+        }
+        const left = latest.get(pair.leftSession);
+        const right = latest.get(pair.rightSession);
+        const man = left && right ? (left.gender === "男" ? left : right.gender === "男" ? right : null) : null;
+        const woman = left && right ? (left.gender === "女" ? left : right.gender === "女" ? right : null) : null;
+        if (man && woman) {
+          await db.delete(matches).where(
+            and(
+              eq(matches.weekKey, weekKey),
+              eq(matches.state, "pending_send"),
+              eq(matches.manProfileId, man.id),
+              eq(matches.womanProfileId, woman.id),
+            ),
+          );
+        }
+      }
       return { ok: true };
     }),
 
@@ -1322,12 +1388,23 @@ export const responseRouter = createRouter({
     return matchJobStatus();
   }),
 
-  dsMatchResult: publicQuery.query(async ({ ctx }) => {
+  /** 有归档的周列表（新周在后），供「匹配结果」页切换历史周 */
+  dsMatchWeeks: publicQuery.query(async ({ ctx }) => {
     await requireAdmin(ctx.req);
-    const { getSetting, DS_RESULT_KEY } = await import("./lib/dsMatch");
-    const raw = await getSetting(DS_RESULT_KEY);
-    return raw ? JSON.parse(raw) : null;
+    const { dsResultWeeks } = await import("./lib/dsMatch");
+    return { weeks: await dsResultWeeks() };
   }),
+
+  /** 匹配结果：默认最新一周；传 weekKey 查历史周（结果按周归档，不会被新一周冲掉） */
+  dsMatchResult: publicQuery
+    .input(z.object({ weekKey: z.string().trim().max(16).optional() }).optional())
+    .query(async ({ input, ctx }) => {
+      await requireAdmin(ctx.req);
+      const { getSetting, DS_RESULT_KEY, dsResultForWeek } = await import("./lib/dsMatch");
+      if (input?.weekKey) return await dsResultForWeek(input.weekKey);
+      const raw = await getSetting(DS_RESULT_KEY);
+      return raw ? JSON.parse(raw) : null;
+    }),
 
   /** AI 配对拖拽调整：交换两条配对记录中指定侧的人（仅待发送状态可调） */
   swapPairMembers: publicQuery
@@ -1354,24 +1431,31 @@ export const responseRouter = createRouter({
       await db.update(matches).set({ [sideAKey]: b[sideBKey] }).where(eq(matches.id, a.id));
       await db.update(matches).set({ [sideBKey]: tmp }).where(eq(matches.id, b.id));
 
-      // 同步 AI匹配页展示用的存储结果（按 matchId 换名字）
-      const { getSetting, setSetting, DS_RESULT_KEY } = await import("./lib/dsMatch");
-      const raw = await getSetting(DS_RESULT_KEY);
-      if (raw) {
+      // 同步 AI匹配页展示用的存储结果（按 matchId 换名字；latest 和按周归档都同步）
+      const { getSetting, setSetting, DS_RESULT_KEY, DS_RESULT_WEEK_PREFIX } = await import("./lib/dsMatch");
+      const syncResult = (raw: string | null) => {
+        if (!raw) return null;
         try {
           const result = JSON.parse(raw) as { globalPairs?: { man: string; woman: string; matchId?: number }[] };
           const pa = result.globalPairs?.find((p) => p.matchId === a.id);
           const pb = result.globalPairs?.find((p) => p.matchId === b.id);
-          if (pa && pb) {
-            const nameA = input.sideA === "man" ? pa.man : pa.woman;
-            const nameB = input.sideB === "man" ? pb.man : pb.woman;
-            if (input.sideA === "man") pa.man = nameB; else pa.woman = nameB;
-            if (input.sideB === "man") pb.man = nameA; else pb.woman = nameA;
-            await setSetting(DS_RESULT_KEY, JSON.stringify(result));
-          }
+          if (!pa || !pb) return null;
+          const nameA = input.sideA === "man" ? pa.man : pa.woman;
+          const nameB = input.sideB === "man" ? pb.man : pb.woman;
+          if (input.sideA === "man") pa.man = nameB; else pa.woman = nameB;
+          if (input.sideB === "man") pb.man = nameA; else pb.woman = nameA;
+          return JSON.stringify(result);
         } catch {
-          /* 结果同步失败不影响 matches 表已完成的交换 */
+          return null; // 结果同步失败不影响 matches 表已完成的交换
         }
+      };
+      const synced = syncResult(await getSetting(DS_RESULT_KEY));
+      if (synced) {
+        await setSetting(DS_RESULT_KEY, synced);
+        await setSetting(`${DS_RESULT_WEEK_PREFIX}${a.weekKey}`, synced);
+      } else {
+        const archived = syncResult(await getSetting(`${DS_RESULT_WEEK_PREFIX}${a.weekKey}`));
+        if (archived) await setSetting(`${DS_RESULT_WEEK_PREFIX}${a.weekKey}`, archived);
       }
       await logAudit("admin", "match.swap", `${input.idA}.${input.sideA} <-> ${input.idB}.${input.sideB}`);
       return { ok: true };
@@ -1415,6 +1499,72 @@ export const responseRouter = createRouter({
 
   // ===== 会员网页互动（/me 本周同桌的TA tab） =====
 
+  /** 后台消息查看：用户之间的小纸条、用户与丘比特的对话、系统通知。
+      三类消息都存在 web_messages 里，靠 kind / notify / to_profile_id 区分：
+      - 纸条：kind=note（from=发送者，to=接收者）
+      - 丘比特对话：kind=user（用户说的）/ kind=bot 且 to=null 且 notify=0（丘比特回复的）
+      - 系统通知：notify=1（from=to=本人，如「配对出炉」「纸条来了」）
+      sim=1 的是灰度模拟期间产生的消息，单独标出，方便区分真假数据。 */
+  adminMessages: publicQuery
+    .input(
+      z.object({
+        // 只看与某个用户相关的消息（发出的 + 收到的）；不传则全量
+        profileId: z.number().int().positive().optional(),
+        // 只看某一类；默认全部
+        kind: z.enum(["all", "note", "chat", "notify"]).default("all"),
+        limit: z.number().int().min(1).max(500).default(200),
+      }),
+    )
+    .query(async ({ input, ctx }) => {
+      await requireAdmin(ctx.req);
+      await ensureTable();
+      const db = getDb();
+      const conds = [];
+      if (input.kind === "note") {
+        conds.push(eq(webMessages.kind, "note"));
+      } else if (input.kind === "chat") {
+        // 丘比特对话：user/bot 且不是系统通知（系统通知也是 kind=bot，但 notify=1）
+        conds.push(or(eq(webMessages.kind, "user"), eq(webMessages.kind, "bot"))!);
+        conds.push(eq(webMessages.notify, 0));
+        conds.push(isNull(webMessages.toProfileId));
+      } else if (input.kind === "notify") {
+        conds.push(eq(webMessages.notify, 1));
+      }
+      if (input.profileId) {
+        conds.push(or(eq(webMessages.fromProfileId, input.profileId), eq(webMessages.toProfileId, input.profileId))!);
+      }
+      const rows = await db
+        .select()
+        .from(webMessages)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(webMessages.id))
+        .limit(input.limit);
+      const profRows = await db.select({ id: profiles.id, name: profiles.name }).from(profiles);
+      const nameOf = new Map(profRows.map((p) => [p.id, p.name]));
+      const label = (id: number | null) => (id == null ? "丘比特" : (nameOf.get(id) ?? `#${id}`));
+      return rows.map((r) => ({
+        id: r.id,
+        // 给前端直接可展示的分类标签
+        category: r.kind === "note" ? ("note" as const) : r.notify === 1 ? ("notify" as const) : ("chat" as const),
+        fromName: r.kind === "bot" && r.toProfileId == null && r.notify !== 1 ? "丘比特" : label(r.fromProfileId),
+        toName: r.kind === "note" ? label(r.toProfileId) : r.notify === 1 ? label(r.fromProfileId) : r.kind === "user" ? "丘比特" : label(r.toProfileId ?? r.fromProfileId),
+        content: r.content ?? "",
+        dayKey: r.dayKey,
+        tag: r.tag,
+        sim: r.sim === 1,
+        createdAt: r.createdAt,
+      }));
+    }),
+
+  /** 后台消息页的用户筛选下拉：全部档案（id + 姓名 + 城市消歧） */
+  adminMessageUsers: publicQuery.query(async ({ ctx }) => {
+    await requireAdmin(ctx.req);
+    await ensureTable();
+    const rows = await getDb().select({ id: profiles.id, name: profiles.name, city: profiles.city }).from(profiles).orderBy(desc(profiles.id));
+    return rows.map((r) => ({ id: r.id, label: `${r.name}${r.city ? `（${r.city}）` : ""} #${r.id}` }));
+  }),
+
+
   /** 我本周的配对 + 对方卡片 + 小纸条记录 + 今日剩余额度 + 给我的推荐语 */
   memberMatchInfo: publicQuery.query(async ({ ctx }) => {
     const profile = await requireMemberProfile(ctx.req);
@@ -1434,7 +1584,7 @@ export const responseRouter = createRouter({
   memberBotHistory: publicQuery.query(async ({ ctx }) => {
     const profile = await requireMemberProfile(ctx.req);
     const { botHistoryWeb } = await import("./lib/webMember");
-    return botHistoryWeb(profile.id);
+    return botHistoryWeb(profile);
   }),
 
   /** 和丘比特网页对话（历史与需求沉淀进 profiles.chat_facts，与企微通道共用） */
@@ -1443,7 +1593,7 @@ export const responseRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const profile = await requireMemberProfile(ctx.req);
       const { botChatWeb } = await import("./lib/webMember");
-      return botChatWeb(profile.id, input.text);
+      return botChatWeb(profile, input.text);
     }),
 
   /** 周一二回访（网页版）：1-5 星 + 改进意见 */
@@ -1493,19 +1643,31 @@ export const responseRouter = createRouter({
     return dateOptions(profile);
   }),
 
-  /** 发送约会邀请（商户或自定义地点+时间，双方都确认见面后） */
+  /** 异地配对专用：周五「是否交换微信」表态。
+      双方都愿意 → 丘比特把微信号发进对方信箱；任一方不愿意 → 本周配对结束。 */
+  memberExchangeWechat: publicQuery
+    .input(z.object({ accept: z.boolean() }))
+    .mutation(async ({ input, ctx }) => {
+      const profile = await requireMemberProfile(ctx.req);
+      const { exchangeWechat } = await import("./lib/webMember");
+      return exchangeWechat(profile, input.accept);
+    }),
+
+  /** 发送约会邀请（商户或自定义地点 + 时段 + 具体时间 + 可选暗号，双方都确认见面后） */
   memberSendInvite: publicQuery
     .input(
       z.object({
         merchantId: z.number().int().positive().nullish(),
         timeSlot: z.string().trim().min(1).max(32),
+        specificTime: z.string().trim().regex(/^([01]\d|2[0-3]):(00|30)$/, "具体时间是 HH:MM 的整点或半点"),
+        signal: z.string().trim().max(64).optional(),
         customPlace: z.string().trim().min(1).max(64).optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       const profile = await requireMemberProfile(ctx.req);
       const { sendInvite } = await import("./lib/invites");
-      return sendInvite(profile, input.merchantId ?? null, input.timeSlot, input.customPlace);
+      return sendInvite(profile, input.merchantId ?? null, input.timeSlot, input.customPlace, input.specificTime, input.signal);
     }),
 
   memberInvites: publicQuery.query(async ({ ctx }) => {
@@ -1520,7 +1682,7 @@ export const responseRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const profile = await requireMemberProfile(ctx.req);
       const { answerInvite } = await import("./lib/invites");
-      return answerInvite(profile.id, input.inviteId, input.accept);
+      return answerInvite(profile, input.inviteId, input.accept);
     }),
 
   /** 「我的信箱」未读通知数（顺带跑节点提醒的懒生成） */
@@ -1539,17 +1701,19 @@ export const responseRouter = createRouter({
     return { ok: true };
   }),
 
-  /** 模拟器（灰度内测）：进入下一天 */
+  /** 模拟器（仅测试环境 staging / 本地开发可用；生产环境一律拒绝） */
   memberSimNextDay: publicQuery.mutation(async ({ ctx }) => {
+    if ((process.env.TZ_ENV !== "staging" && env.isProduction) || ctx.req.headers.get("x-tz-sim") !== "1") return { ok: false as const, error: "时间模拟只在测试环境可用" };
     const profile = await requireMemberProfile(ctx.req);
     const today = profile.simDate ?? cstDayKey();
     const next = shiftDayKey(today, 1);
     await getDb().update(profiles).set({ simDate: next }).where(eq(profiles.id, profile.id));
-    return { ok: true, simDate: next };
+    return { ok: true as const, simDate: next };
   }),
 
-  /** 模拟器重置：回到本周二，清空我这对的纸条/邀请/定案 */
+  /** 模拟器重置（仅测试环境）：回到本周二，清空我这对的纸条/邀请/定案 */
   memberSimReset: publicQuery.mutation(async ({ ctx }) => {
+    if ((process.env.TZ_ENV !== "staging" && env.isProduction) || ctx.req.headers.get("x-tz-sim") !== "1") return { ok: false as const, error: "时间模拟只在测试环境可用" };
     const profile = await requireMemberProfile(ctx.req);
     await ensureTable();
     const db = getDb();
@@ -1568,7 +1732,7 @@ export const responseRouter = createRouter({
       );
       await db.delete(dateInvites).where(eq(dateInvites.matchId, m.id));
       // 回到「已空投」的初始态：见面确认、约会定案、回访全部清零（推荐语保留，重新生成很贵）
-      await db.update(matches).set({ state: "sent", manReply: null, womanReply: null, dateMerchantId: null, dateTimeSlot: null, met: null, score: null, willing: null }).where(eq(matches.id, m.id));
+      await db.update(matches).set({ state: "sent", manReply: null, womanReply: null, dateMerchantId: null, dateTimeSlot: null, dateTimeSpecific: null, dateSignal: null, met: null, score: null, willing: null }).where(eq(matches.id, m.id));
     }
     // 回到本周二（CST 日历日直接当 UTC 取星期几）
     const todayCst = cstDayKey();

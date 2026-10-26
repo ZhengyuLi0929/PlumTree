@@ -81,6 +81,8 @@ export const profiles = mysqlTable("profiles", {
   chatFacts: text("chat_facts"),
   /** 本周约会倾向 JSON：{ locations, activities, times, customLocation, customActivity } */
   datePrefs: text("date_prefs"),
+  /** AI 总结的个人画像（本人可编辑；只用于后台匹配，不进对方可见的名片） */
+  aiPersona: text("ai_persona"),
   /** 模拟日期（YYYY-MM-DD，仅灰度内测用；null=真实时间） */
   simDate: varchar("sim_date", { length: 10 }),
   /** 「我的信箱」通知读到哪了（晚于这个时间的 notify 消息算未读） */
@@ -188,6 +190,16 @@ export const matches = mysqlTable("matches", {
   /** 约会定案：商户与时间（首个被接受的邀请写入） */
   dateMerchantId: bigint("date_merchant_id", { mode: "number" }),
   dateTimeSlot: varchar("date_time_slot", { length: 32 }),
+  /** 约会定案：具体时间（HH:MM，所选时段内的半点/整点） */
+  dateTimeSpecific: varchar("date_time_specific", { length: 8 }),
+  /** 约会定案：见面暗号/穿着特征（ optional，帮两人在店里认出彼此） */
+  dateSignal: varchar("date_signal", { length: 64 }),
+  /** 异地配对专用：男方/女方是否愿意交换微信（yes / no，未表态为空）。
+      异地配对不走选时间地点流程，周五改为询问是否交换微信。 */
+  wechatManReply: varchar("wechat_man_reply", { length: 8 }),
+  wechatWomanReply: varchar("wechat_woman_reply", { length: 8 }),
+  /** 异地配对：双方微信号已通过丘比特信箱发给对方的时间（未交换为空） */
+  wechatExchangedAt: timestamp("wechat_exchanged_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -291,6 +303,10 @@ export const dateInvites = mysqlTable("date_invites", {
   fromProfileId: bigint("from_profile_id", { mode: "number" }).notNull(),
   merchantId: bigint("merchant_id", { mode: "number" }).notNull(),
   timeSlot: varchar("time_slot", { length: 32 }).notNull(),
+  /** 具体时间（HH:MM，time_slot 时段内） */
+  specificTime: varchar("specific_time", { length: 8 }),
+  /** 见面暗号/穿着特征 */
+  signal: varchar("signal", { length: 64 }),
   /** pending / accepted / rejected / superseded */
   status: varchar("status", { length: 16 }).notNull().default("pending"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -318,5 +334,7 @@ export const webMessages = mysqlTable("web_messages", {
   notify: int("notify").notNull().default(0),
   /** 通知去重键：同一天同一 tag 只发一次（如 note-open / tue-prompt / fri-confirm / feedback） */
   tag: varchar("tag", { length: 32 }),
+  /** 1=灰度链接（?beta=1）模拟期间产生的消息；正式链接不展示、不计未读，彻底隔离 */
+  sim: int("sim").notNull().default(0),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });

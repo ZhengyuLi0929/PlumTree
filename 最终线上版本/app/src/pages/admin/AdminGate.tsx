@@ -11,6 +11,7 @@ const TABS = [
   ["feedback", "改进意见"],
   ["ops", "运营指标"],
   ["visits", "访问统计"],
+  ["messages", "消息记录"],
 ] as const;
 
 export default function AdminGate() {

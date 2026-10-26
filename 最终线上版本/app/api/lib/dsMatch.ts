@@ -9,7 +9,8 @@ import { chat } from "./llm";
 import { logCron } from "./botStore";
 import { isoWeekKey } from "./enroll";
 import { scorePair, type PoolUser } from "./matching";
-import { participatesThisWeek } from "./botStore";
+import { participatesThisWeek, chatFactsForMatching, previousPairKeys } from "./botStore";
+import { manualLocks } from "./reconcile";
 
 // ===== 键值配置 =====
 export async function getSetting(key: string): Promise<string | null> {
@@ -29,6 +30,30 @@ export async function setSetting(key: string, value: string) {
 export const DS_PROMPT_KEY = "dsMatch:promptV2";
 export const DS_RESULT_KEY = "dsMatch:lastResult";
 export const DS_TUNABLES_KEY = "dsMatch:tunables";
+/** 按周归档的匹配结果：dsMatch:result:<weekKey>；周列表存在 dsMatch:weeks（JSON 数组，新周在后） */
+export const DS_RESULT_WEEK_PREFIX = "dsMatch:result:";
+export const DS_WEEKS_KEY = "dsMatch:weeks";
+
+export async function dsResultWeeks(): Promise<string[]> {
+  const raw = await getSetting(DS_WEEKS_KEY);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw) as unknown;
+    return Array.isArray(arr) ? arr.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function dsResultForWeek(weekKey: string): Promise<MatchResult | null> {
+  const raw = await getSetting(`${DS_RESULT_WEEK_PREFIX}${weekKey}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as MatchResult;
+  } catch {
+    return null;
+  }
+}
 
 export type DsTunables = { topK: number; concurrency: number };
 export const DEFAULT_TUNABLES: DsTunables = { topK: 8, concurrency: 5 };
@@ -79,6 +104,13 @@ export type MaskedCard = {
   intro: string;
   expectation: string;
   value: string;
+  /** 择偶需求：本人和丘比特聊天沉淀、并在「我的择偶需求」卡确认过的总结；只用于这里打分，不进对方可见名片 */
+  needs: string;
+  /** 本周约会倾向里的可约时间/地点（用于时间地点交集硬过滤；没填 = 不约束） */
+  times: string[];
+  locations: string[];
+  /** 地点填了「更多偏好」自定义内容 → 交集无法判断，不按地点过滤 */
+  locationOpen: boolean;
 };
 
 export type PoolData = {
@@ -92,14 +124,30 @@ export type PoolData = {
 
 export type SideScore = { rounds: number[]; reasons: string[] };
 
+/** 线下推进情况（历史周从运营记录导入；当周结果没有此字段） */
+export type PairOutcome = {
+  /** 两天小纸条递送情况（如 ✅ / 男✅女❌） */
+  note1: string;
+  note2: string;
+  /** 见面短信是否发出 */
+  meetSms: string;
+  /** 双方确认情况（✅ / 男✅女❌ / ❌…） */
+  confirm: string;
+  /** 约会是否成行（✅ / 时间地点约不上❌…） */
+  booked: string;
+  /** 备注（如「上海」专场） */
+  remark?: string;
+};
+
 export type MatchResult = {
+  weekKey: string;
   ranAt: string;
   eligibleCount: number;
   globalSum: number;
   droppedDuplicates: PoolData["droppedDuplicates"];
-  skippedCount: { 异地: number; 同班: number };
+  skippedCount: { 配对过: number; 异地: number; 同班: number; 时间无交集: number; 地点无交集: number };
   scoringFailures: string[];
-  globalPairs: { man: string; woman: string; manSat: number; womanSat: number; harmony: number; manReasons: string[]; womanReasons: string[] }[];
+  globalPairs: { man: string; woman: string; manSat: number; womanSat: number; harmony: number; manReasons: string[]; womanReasons: string[]; outcome?: PairOutcome }[];
   localMen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
   localWomen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
   unmatchedMen: string[];
@@ -140,7 +188,11 @@ function redactText(text: string, people: { name: string; code: string }[]) {
   return out;
 }
 
-export function preparePoolData(rows: ProfileRow[], typeCodeOf: (sessionId: string) => string | null): PoolData {
+export function preparePoolData(
+  rows: ProfileRow[],
+  typeCodeOf: (sessionId: string) => string | null,
+  prevPairs: Set<string> = new Set(),
+): PoolData {
   const byKey = new Map<string, ProfileRow>();
   for (const r of rows) {
     const key = normWechat(r.wechat) || `name:${r.name.trim()}`;
@@ -185,22 +237,37 @@ export function preparePoolData(rows: ProfileRow[], typeCodeOf: (sessionId: stri
     };
   }
 
-  const toCard = (r: ProfileRow): MaskedCard => ({
-    id: idOf.get(r.id)!,
-    gender: r.gender,
-    birthYear: r.birthYear,
-    heightCm: r.height,
-    mbti: r.mbti ?? "",
-    job: r.job ?? "",
-    prefMinHeight: r.prefMinHeight,
-    prefBirthFrom: r.prefBirthFrom,
-    prefBirthTo: r.prefBirthTo,
-    acceptDistance: r.acceptDistance ?? "",
-    typeCode: typeCodeOf(r.sessionId),
-    intro: redactText(r.intro ?? "", allPeople).slice(0, 160),
-    expectation: redactText(r.expectation ?? "", allPeople).slice(0, 120),
-    value: redactText(r.value ?? "", allPeople).slice(0, 80),
-  });
+  const toCard = (r: ProfileRow): MaskedCard => {
+    // 本周约会倾向：参加本周匹配的人 datePrefs 一定是本周存的（上游已按 participatesThisWeek 过滤）
+    let prefs: { times?: string[]; locations?: string[]; customLocation?: string } = {};
+    try {
+      prefs = r.datePrefs ? (JSON.parse(r.datePrefs) as typeof prefs) : {};
+    } catch {
+      prefs = {};
+    }
+    const MORE = "更多偏好（请填写）";
+    const locations = (prefs.locations ?? []).filter((x) => x !== MORE);
+    return {
+      id: idOf.get(r.id)!,
+      gender: r.gender,
+      birthYear: r.birthYear,
+      heightCm: r.height,
+      mbti: r.mbti ?? "",
+      job: r.job ?? "",
+      prefMinHeight: r.prefMinHeight,
+      prefBirthFrom: r.prefBirthFrom,
+      prefBirthTo: r.prefBirthTo,
+      acceptDistance: r.acceptDistance ?? "",
+      typeCode: typeCodeOf(r.sessionId),
+      intro: redactText(r.intro ?? "", allPeople).slice(0, 160),
+      expectation: redactText(r.expectation ?? "", allPeople).slice(0, 120),
+      value: redactText(r.value ?? "", allPeople).slice(0, 80),
+      needs: redactText(chatFactsForMatching(r.chatFacts).text, allPeople).slice(0, 300),
+      times: prefs.times ?? [],
+      locations,
+      locationOpen: (prefs.locations ?? []).includes(MORE) || Boolean(prefs.customLocation?.trim()),
+    };
+  };
 
   const menCards = men.map(toCard);
   const womenCards = women.map(toCard);
@@ -210,12 +277,27 @@ export function preparePoolData(rows: ProfileRow[], typeCodeOf: (sessionId: stri
     for (const w of womenCards) {
       const mi = idMap[m.id];
       const wi = idMap[w.id];
+      // 历史配对过（以往任何一周、非取消）→ 不再重复匹配
+      if (prevPairs.has(`${mi.profileId}:${wi.profileId}`)) {
+        skipped.push({ man: mi.name, woman: wi.name, reason: "配对过" });
+        continue;
+      }
       if (mi.location !== wi.location) {
         skipped.push({ man: mi.name, woman: wi.name, reason: "异地" });
         continue;
       }
       if (mi.classKey && wi.classKey && mi.classKey === wi.classKey) {
         skipped.push({ man: mi.name, woman: wi.name, reason: "同班" });
+        continue;
+      }
+      // 时间交集：双方都填了可约时间但完全没交集 → 周五也约不起来，先不配
+      if (m.times.length > 0 && w.times.length > 0 && !m.times.some((t) => w.times.includes(t))) {
+        skipped.push({ man: mi.name, woman: wi.name, reason: "时间无交集" });
+        continue;
+      }
+      // 地点交集：双方都填了倾向地点（且没人用「更多偏好」自定义）但没交集 → 先不配
+      if (!m.locationOpen && !w.locationOpen && m.locations.length > 0 && w.locations.length > 0 && !m.locations.some((l) => w.locations.includes(l))) {
+        skipped.push({ man: mi.name, woman: wi.name, reason: "地点无交集" });
         continue;
       }
       eligible.push({ man: m.id, woman: w.id });
@@ -295,6 +377,7 @@ function cardText(card: MaskedCard) {
     `自我介绍: ${card.intro || "（空）"}`,
     `理想型: ${card.expectation || "（空）"}`,
     `最看重: ${card.value || "（空）"}`,
+    `择偶需求（和丘比特聊天中沉淀、本人确认过）: ${card.needs || "（空）"}`,
   ].join("\n");
 }
 
@@ -501,13 +584,17 @@ export function aggregateResults(pool: PoolData, eligible: PoolData["eligible"],
   });
 
   return {
+    weekKey: isoWeekKey(),
     ranAt: new Date().toISOString(),
     eligibleCount: pairs.size,
     globalSum: Math.round(globalSum * 100) / 100,
     droppedDuplicates: pool.droppedDuplicates,
     skippedCount: {
+      配对过: pool.skipped.filter((s) => s.reason === "配对过").length,
       异地: pool.skipped.filter((s) => s.reason === "异地").length,
       同班: pool.skipped.filter((s) => s.reason === "同班").length,
+      时间无交集: pool.skipped.filter((s) => s.reason === "时间无交集").length,
+      地点无交集: pool.skipped.filter((s) => s.reason === "地点无交集").length,
     },
     scoringFailures: failures,
     globalPairs,
@@ -516,6 +603,20 @@ export function aggregateResults(pool: PoolData, eligible: PoolData["eligible"],
     unmatchedMen: menIds.filter((id) => !usedM.has(idMap[id].name)).map((id) => idMap[id].name),
     unmatchedWomen: womenIds.filter((id) => !usedW.has(idMap[id].name)).map((id) => idMap[id].name),
   };
+}
+
+/** 清掉本周上一轮 AI 留下的待发送配对行；手动配对（match_pairs 同步来的）行必须保留——手动优先级最高 */
+export async function clearStaleAiMatches(weekKey: string, manualKeys: Set<string>): Promise<number> {
+  await ensureTable();
+  const db = getDb();
+  const stale = await db.select().from(matches).where(and(eq(matches.weekKey, weekKey), eq(matches.state, "pending_send")));
+  let cleared = 0;
+  for (const m of stale) {
+    if (manualKeys.has(`${m.manProfileId}:${m.womanProfileId}`)) continue;
+    await db.delete(matches).where(eq(matches.id, m.id));
+    cleared++;
+  }
+  return cleared;
 }
 
 // ===== 任务执行（后台 job） =====
@@ -544,15 +645,25 @@ export async function runDeepseekMatch(): Promise<void> {
     await ensureTable();
     const db = getDb();
     const allRows = await db.select().from(profiles);
+    const weekKey = isoWeekKey();
+    // 手动匹配（match_pairs）的用户具有最高优先级、视为已匹配完毕：AI 匹配不再介入这些人
+    const manual = await manualLocks(weekKey);
+    if (manual.ids.size > 0) job.errors.push(`本周手动匹配 ${manual.ids.size} 人视为已匹配完毕，AI 不再介入`);
     // 只匹配在 /me 打开了「参加本周约会」开关的用户（默认不参加）
-    const rows = allRows.filter((r) => participatesThisWeek(r.datePrefs));
+    const rows = allRows.filter((r) => participatesThisWeek(r.datePrefs, weekKey) && !manual.ids.has(r.id));
     job.errors.push(`参加本周匹配 ${new Set(rows.map((r) => r.id)).size} 人 / 报名共 ${new Set(allRows.map((r) => r.id)).size} 人（其余未开开关）`);
     const { responsesV3 } = await import("../../db/schema");
     const quizRows = await db.select().from(responsesV3);
     const bySession = new Map<string, string>();
     for (const r of quizRows) bySession.set(r.sessionId, r.typeCode);
 
-    const pool = preparePoolData(rows, (sid) => bySession.get(sid) ?? null);
+    // 以往任何一周配对过的组合（无论最终状态）本周不再匹配；只有管理员手动指定同一对才是例外
+    const prevPairs = await previousPairKeys(weekKey);
+    const pool = preparePoolData(rows, (sid) => bySession.get(sid) ?? null, prevPairs);
+    const timeLocDropped = pool.skipped.filter((s) => s.reason === "时间无交集" || s.reason === "地点无交集").length;
+    const pairedBefore = pool.skipped.filter((s) => s.reason === "配对过").length;
+    if (pairedBefore > 0) job.errors.push(`历史配对过、本周不再重复：${pairedBefore} 对`);
+    if (timeLocDropped > 0) job.errors.push(`时间/地点无交集硬过滤：${timeLocDropped} 对`);
     const { eligible, hardDropped } = prefilterEligible(pool, tunables.topK);
     if (hardDropped > 0) job.errors.push(`规则硬雷区预筛掉 ${hardDropped} 对（不满足身高/年龄/异地要求）`);
     await logCron("dsMatch.prefilter", { before: pool.eligible.length, after: eligible.length, topK: tunables.topK });
@@ -573,9 +684,9 @@ export async function runDeepseekMatch(): Promise<void> {
     );
     const result = aggregateResults(pool, eligible, pairScores, job.errors.slice(hardDropped > 0 ? 1 : 0));
 
-    // AI 配对写回 matches 表（pending_send），接上空投/短信流程
-    const weekKey = isoWeekKey();
-    await db.delete(matches).where(and(eq(matches.weekKey, weekKey), eq(matches.state, "pending_send")));
+    // AI 配对写回 matches 表（pending_send），接上空投/短信流程。
+    // 只清上一轮 AI 的待发送行，手动配对行保留（AI 不能覆盖手动匹配的结果）
+    await clearStaleAiMatches(weekKey, manual.keys);
     for (const p of result.globalPairs) {
       const man = Object.values(pool.idMap).find((x) => x.name === p.man);
       const woman = Object.values(pool.idMap).find((x) => x.name === p.woman);
@@ -591,7 +702,12 @@ export async function runDeepseekMatch(): Promise<void> {
       (p as { matchId?: number }).matchId = Number(inserted[0].insertId);
     }
 
-    await setSetting(DS_RESULT_KEY, JSON.stringify(result));
+    // 结果持久化：latest（兼容旧页面）+ 按周归档（新一周不会冲掉历史周的 AI 分数）
+    const payload = JSON.stringify(result);
+    await setSetting(DS_RESULT_KEY, payload);
+    await setSetting(`${DS_RESULT_WEEK_PREFIX}${weekKey}`, payload);
+    const weeks = await dsResultWeeks();
+    if (!weeks.includes(weekKey)) await setSetting(DS_WEEKS_KEY, JSON.stringify([...weeks, weekKey]));
     await logCron("dsMatch.done", { eligible: result.eligibleCount, pairs: result.globalPairs.length, sum: result.globalSum, failures: result.scoringFailures.length });
     job.state = "done";
   } catch (err) {

@@ -9,6 +9,18 @@ const MATCH_STATE_LABEL: Record<string, string> = {
   declined: "谢绝", dating: "约会中", done: "已完成", cancelled: "已轮空",
 };
 
+/** 历史周一对的线下推进情况（从运营记录导入） */
+type PairOutcome = { note1: string; note2: string; meetSms: string; confirm: string; booked: string; remark?: string };
+type HistoryPair = {
+  man: string; woman: string; manSat: number; womanSat: number; harmony: number;
+  manReasons: string[]; womanReasons: string[]; outcome?: PairOutcome;
+};
+type HistoryResult = {
+  weekKey?: string; ranAt: string; eligibleCount: number; globalSum: number;
+  globalPairs: HistoryPair[];
+  unmatchedMen?: string[]; unmatchedWomen?: string[];
+};
+
 export default function AdminAirdrop() {
   return <AirdropPanel />;
 }
@@ -20,6 +32,9 @@ function AirdropPanel() {
   const [err, setErr] = useState("");
   const [previewFor, setPreviewFor] = useState<number | null>(null);
   const [blessingFor, setBlessingFor] = useState<{ id: number; man: string; woman: string } | null>(null);
+  // 周切换：空串 = 本周实时队列；历史周看归档的匹配结果 + 线下推进情况
+  const weeksQ = trpc.responses.dsMatchWeeks.useQuery();
+  const [week, setWeek] = useState("");
 
   const run = async (p: Promise<unknown>) => {
     setErr("");
@@ -30,13 +45,34 @@ function AirdropPanel() {
   if (q.error || !q.data) return <p className="text-sm" style={{ color: "#a3988a" }}>暂无数据（需要数据库连接正常）。</p>;
   const items = q.data.items;
   const pending = items.filter((i) => i.state === "pending_send");
+  const weeks = weeksQ.data?.weeks ?? [];
 
   return (
     <>
-      <p className="text-sm mb-4" style={{ color: "#7a7060" }}>
-        本周 {q.data.weekKey} · 共 {items.length} 对 · 待确认 {pending.length} 对。
-        确认前先预览短信内容；短信服务未配置时只会展示、不会真的发出。
-      </p>
+      <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+        <p className="text-sm" style={{ color: "#7a7060" }}>
+          {week
+            ? `历史周 ${week} · 归档的匹配结果与线下推进情况（只读）。`
+            : `本周 ${q.data.weekKey} · 共 ${items.length} 对 · 待确认 ${pending.length} 对。确认前先预览短信内容；短信服务未配置时只会展示、不会真的发出。`}
+        </p>
+        {weeks.length > 0 && (
+          <select
+            value={week}
+            onChange={(e) => setWeek(e.target.value)}
+            className="text-sm px-4 py-2 rounded-full outline-none cursor-pointer shrink-0"
+            style={{ background: "#FFFDF6", color: "#3d3830", border: "2px solid #E8DCC0" }}
+          >
+            <option value="">本周（{q.data.weekKey}）</option>
+            {weeks.map((w) => (
+              <option key={w} value={w}>{w}</option>
+            ))}
+          </select>
+        )}
+      </div>
+      {week ? (
+        <HistoryWeekView weekKey={week} />
+      ) : (
+        <>
       {err && <p className="text-sm mb-3 font-semibold" style={{ color: "#F97028" }}>{err}</p>}
       {pending.length > 0 && (
         <div className="mb-4">
@@ -73,13 +109,15 @@ function AirdropPanel() {
                 >
                   推荐语
                 </button>
-                {i.state === "pending_send" && (
+                {(i.state === "pending_send" || i.state === "sent") && (
                   <button
                     onClick={() => setPreviewFor(i.id)}
                     className="text-xs px-4 py-2 rounded-full"
-                    style={{ background: "#F97028", color: "#FFFDF6" }}
+                    style={i.state === "pending_send"
+                      ? { background: "#F97028", color: "#FFFDF6" }
+                      : { background: "#FFFDF6", color: "#7a7060", border: "2px solid #E8DCC0" }}
                   >
-                    确认发送
+                    {i.state === "pending_send" ? "确认发送" : "补发短信"}
                   </button>
                 )}
               </div>
@@ -89,6 +127,8 @@ function AirdropPanel() {
       </Card>
 
       <ManualPairsCard />
+        </>
+      )}
       {previewFor != null && (
         <AirdropPreviewDialog
           item={items.find((x) => x.id === previewFor)!}
@@ -107,6 +147,85 @@ function AirdropPanel() {
         />
       )}
     </>
+  );
+}
+
+/** 历史周归档视图：匹配结果 + 每对 AI 评分与理由 + 是否发信息/是否约会 */
+function HistoryWeekView({ weekKey }: { weekKey: string }) {
+  const q = trpc.responses.dsMatchResult.useQuery({ weekKey });
+  if (q.isLoading) return <p className="text-center py-16 font-display" style={{ color: "#a3988a" }}>加载中…</p>;
+  const data = q.data as HistoryResult | null;
+  if (!data) return <p className="text-sm" style={{ color: "#a3988a" }}>这一周没有归档数据。</p>;
+  return (
+    <>
+      <p className="text-sm mb-4" style={{ color: "#7a7060" }}>
+        {data.weekKey ?? weekKey} · 运行时间：{new Date(data.ranAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} · 共 {data.globalPairs.length} 对（和谐分和 {data.globalSum}）
+      </p>
+      <Card title={`匹配结果 · ${data.globalPairs.length} 对`}>
+        <div className="flex flex-col gap-2">
+          {data.globalPairs.map((p, i) => (
+            <HistoryPairRow key={i} p={p} rank={i + 1} />
+          ))}
+        </div>
+      </Card>
+      {((data.unmatchedMen?.length ?? 0) > 0 || (data.unmatchedWomen?.length ?? 0) > 0) && (
+        <Card title="当周未配上">
+          <p className="text-sm mb-1" style={{ color: "#7a7060" }}>男生：{data.unmatchedMen?.join("、") || "无"}</p>
+          <p className="text-sm" style={{ color: "#7a7060" }}>女生：{data.unmatchedWomen?.join("、") || "无"}</p>
+        </Card>
+      )}
+    </>
+  );
+}
+
+function HistoryPairRow({ p, rank }: { p: HistoryPair; rank: number }) {
+  const [open, setOpen] = useState(false);
+  const hot = p.harmony >= 75;
+  return (
+    <div className="rounded-2xl overflow-hidden" style={{ background: hot ? "#FFF1E8" : "#FBF3E3" }}>
+      <button type="button" onClick={() => setOpen(!open)} className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left">
+        <p className="text-sm font-semibold" style={{ color: "#121212" }}>
+          <span style={{ color: "#F97028" }}>{rank}. </span>
+          {p.man} <span style={{ color: "#a3988a" }}>×</span> {p.woman}
+        </p>
+        <p className="text-xs shrink-0" style={{ color: "#a3988a" }}>
+          男 <b style={{ color: "#F97028" }}>{p.manSat}</b> · 女 <b style={{ color: "#F97028" }}>{p.womanSat}</b> · 和谐 <b style={{ color: hot ? "#F97028" : "#3d3830" }}>{p.harmony}</b> {open ? "▲" : "▼"}
+        </p>
+      </button>
+      {/* 线下推进情况（历史周从运营记录导入）：小纸条 / 见面短信 / 双方确认 / 是否成行 */}
+      {p.outcome && (
+        <div className="px-4 pb-3 flex flex-wrap gap-1.5">
+          {[
+            ["纸条10/14", p.outcome.note1],
+            ["纸条10/15", p.outcome.note2],
+            ["见面短信", p.outcome.meetSms],
+            ["双方确认", p.outcome.confirm],
+            ["约会成行", p.outcome.booked],
+          ].filter(([, v]) => v).map(([label, v]) => (
+            <span key={label} className="text-[11px] px-2.5 py-1 rounded-full" style={{ background: "#FFFDF6", color: "#5a5347", border: "1px solid #E8DCC0" }}>
+              {label} {v}
+            </span>
+          ))}
+          {p.outcome.remark && (
+            <span className="text-[11px] px-2.5 py-1 rounded-full" style={{ background: "#FFFDF6", color: "#F97028", border: "1px solid #F97028" }}>
+              {p.outcome.remark}
+            </span>
+          )}
+        </div>
+      )}
+      {open && (
+        <div className="px-4 pb-4 grid md:grid-cols-2 gap-3 text-xs leading-relaxed" style={{ color: "#5a5347" }}>
+          <div className="rounded-xl p-3" style={{ background: "#FFFDF6" }}>
+            <p className="font-display mb-1" style={{ color: "#F97028" }}>男方视角</p>
+            {p.manReasons.map((r, i) => <p key={i} className="mb-1">{["初见", "一个月", "长期"][i]}：{r}</p>)}
+          </div>
+          <div className="rounded-xl p-3" style={{ background: "#FFFDF6" }}>
+            <p className="font-display mb-1" style={{ color: "#F489A3" }}>女方视角</p>
+            {p.womanReasons.map((r, i) => <p key={i} className="mb-1">{["初见", "一个月", "长期"][i]}：{r}</p>)}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -201,8 +320,8 @@ function AirdropPreviewDialog({ item, onClose }: {
         {preview.isLoading && <p className="text-sm" style={{ color: "#a3988a" }}>加载中…</p>}
         {data && !data.smsConfigured && !sendResult && (
           <div className="rounded-xl p-3 mb-3" style={{ background: "#FDEAE0" }}>
-            <p className="text-sm font-semibold" style={{ color: "#9a3412" }}>短信服务还没有配置好，现在点发送也发不出去。</p>
-            <p className="text-xs mt-1" style={{ color: "#7a7060" }}>下面是配好之后会发给双方的短信内容（仅预览，不会真的发送）。</p>
+            <p className="text-sm font-semibold" style={{ color: "#9a3412" }}>短信服务还没有配置好，短信发不出去。</p>
+            <p className="text-xs mt-1" style={{ color: "#7a7060" }}>确认后双方仍会在网页端看到本周配对（短信只是额外提醒）。下面是配好短信后会发给双方的内容。</p>
           </div>
         )}
         {data && (
@@ -221,14 +340,14 @@ function AirdropPreviewDialog({ item, onClose }: {
             {sendResult.map((d, i) => <p key={i} className="text-sm" style={{ color: "#3d3830" }}>{d}</p>)}
           </div>
         ) : (
-          data?.smsConfigured && (
+          data && (
             <button
               onClick={doSend}
               disabled={confirm.isPending}
               className="w-full font-display text-base py-3 rounded-full disabled:opacity-50"
               style={{ background: "#F97028", color: "#FFFDF6" }}
             >
-              {confirm.isPending ? "发送中…" : "确认发送这两条短信"}
+              {confirm.isPending ? "发送中…" : data.smsConfigured ? "确认发送这两条短信" : "确认发送（网页可见，无短信）"}
             </button>
           )
         )}

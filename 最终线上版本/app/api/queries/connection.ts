@@ -27,6 +27,12 @@ export function getPool() {
       enableKeepAlive: true,
       keepAliveInitialDelay: 30_000,
     });
+    // drizzle 的 timestamp 列按 UTC 解析（new Date(value + "+0000")），会话时区必须钉死 UTC：
+    // 否则 MySQL 按会话时区（如服务器 +8）返回本地墙钟时间，drizzle 再当 UTC 解析，
+    // 所有 CURRENT_TIMESTAMP 写入的时间读出来整体偏 +8 小时（前端显示成“未来的时间”）。
+    pool.on("connection", (conn) => {
+      void conn.query("SET time_zone = '+00:00'");
+    });
   }
   return pool;
 }
@@ -95,6 +101,7 @@ const DDL = [
     consent_at timestamp NULL,
     chat_facts text,
     date_prefs text,
+    ai_persona text,
     sim_date varchar(10),
     created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`,
@@ -309,7 +316,17 @@ export async function ensureTable() {
       `ALTER TABLE matches ADD COLUMN feedback_by bigint`,
       `ALTER TABLE web_messages ADD COLUMN notify int NOT NULL DEFAULT 0`,
       `ALTER TABLE web_messages ADD COLUMN tag varchar(32)`,
+      `ALTER TABLE web_messages ADD COLUMN sim int NOT NULL DEFAULT 0`,
       `ALTER TABLE profiles ADD COLUMN notify_read_at timestamp NULL`,
+      `ALTER TABLE profiles ADD COLUMN ai_persona text`,
+      `ALTER TABLE matches ADD COLUMN date_time_specific varchar(8)`,
+      `ALTER TABLE matches ADD COLUMN date_signal varchar(64)`,
+      `ALTER TABLE date_invites ADD COLUMN specific_time varchar(8)`,
+      `ALTER TABLE date_invites ADD COLUMN \`signal\` varchar(64)`,
+      // 异地配对换微信流程（功能：双方都愿意才由丘比特把微信号发给对方）
+      `ALTER TABLE matches ADD COLUMN wechat_man_reply varchar(8)`,
+      `ALTER TABLE matches ADD COLUMN wechat_woman_reply varchar(8)`,
+      `ALTER TABLE matches ADD COLUMN wechat_exchanged_at timestamp NULL`,
     ];
     for (const sql of alters) {
       try {
