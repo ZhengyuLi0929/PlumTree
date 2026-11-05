@@ -23,9 +23,9 @@ export default function MeGate() {
   // 预览口令：/me?preview=142857（线上也可查看；写库只在本地开发环境生效）
   const preview = new URLSearchParams(window.location.search).get("preview") === "142857";
   // 灰度开关：默认人人可见全部 tab；?beta=0 临时回退旧版单页（tz_beta 只决定 UI 形态）。
-  // ?beta=1 是灰度链接：恢复新 tab + 启用时间模拟。模拟头由 trpc provider 直接读当前 URL
-  // 的 beta=1 决定（不读本 storage），所以正式链接即使在同一标签页打开也绝对不会有模拟时间；
-  // 下面的 NavLink/Navigate 都会保留 location.search，灰度会话内跳 tab 不会丢 ?beta=1。
+  // ?beta=1 只负责恢复新 tab；只有在 staging 域名才会同时启用时间模拟。
+  // 生产域名上的 beta 链接不会发送模拟头，服务端也会再次硬拒绝模拟请求。
+  // NavLink/Navigate 保留 location.search，让 staging 灰度会话内跳 tab 不丢参数。
   const q = new URLSearchParams(window.location.search);
   if (q.get("beta") === "1") sessionStorage.setItem("tz_beta", "1");
   if (q.get("beta") === "0") sessionStorage.setItem("tz_beta", "0");
@@ -118,7 +118,7 @@ export function MeIndex() {
     <>
       <PersonaCards data={data} />
       <PhotoWall photos={data.photos ?? []} preview={preview} />
-      <ProfileCard p={p} preview={preview} />
+      <ProfileCard p={p} preview={preview} photoCount={(data.photos ?? []).length} />
       <DatePrefsCard raw={p.datePrefs} participate={p.participate === true} preview={preview} />
       {!preview && <ChangePasswordCard />}
     </>

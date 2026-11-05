@@ -6,7 +6,12 @@ import { defineConfig } from "vite"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ command }) => {
+  const stagingBuild = process.env.TZ_BUILD_TARGET === "staging" || (command === "serve" && process.env.TZ_BUILD_TARGET !== "prod");
+  return {
+  define: {
+    __STAGING_BUILD__: JSON.stringify(stagingBuild),
+  },
   plugins: [
     devServer({ entry: "api/boot.ts", exclude: [/^\/(?!api\/).*$/] }),
     inspectAttr(), react()],
@@ -23,7 +28,8 @@ export default defineConfig({
   },
   envDir: path.resolve(__dirname),
   build: {
-    outDir: path.resolve(__dirname, "dist/public"),
+    outDir: path.resolve(__dirname, stagingBuild ? "dist/public" : "dist-prod/public"),
     emptyOutDir: true,
   },
+  };
 });

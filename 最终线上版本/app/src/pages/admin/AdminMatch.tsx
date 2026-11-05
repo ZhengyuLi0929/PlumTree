@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { trpcErrorMessage } from "@/lib/errors";
 import { downloadCardHtml, downloadCardImage, type CardPerson } from "@/lib/matchCard";
+import { prefsToText } from "@/lib/mateNeeds";
 import MatchCardEmbed from "@/components/MatchCardEmbed";
 import { Card, Row, quizView, type User } from "./_shared";
 
@@ -42,6 +43,8 @@ function MatchPanel() {
   const inFemales = singles.filter((u) => u.participate && u.gender === "女");
   const outMales = singles.filter((u) => !u.participate && u.gender === "男");
   const outFemales = singles.filter((u) => !u.participate && u.gender === "女");
+  // 自助注册允许先只填姓名、手机号和密码；性别为空时也要在后台可见。
+  const profilePending = singles.filter((u) => u.gender !== "男" && u.gender !== "女");
 
   const refresh = async (p: Promise<unknown>) => {
     setErr("");
@@ -156,8 +159,18 @@ function MatchPanel() {
         </Card>
       </div>
 
+      {profilePending.length > 0 && (
+        <div className="mt-4">
+          <Card title={`资料待完善 · ${profilePending.length} 人`}>
+            <p className="text-xs mb-3" style={{ color: "#a3988a" }}>自助注册的新用户会显示在这里；补全性别等资料前，不进入自动匹配。</p>
+            <List users={profilePending} pick={pick} onToggle={toggle} onOpen={setOpenId} />
+          </Card>
+        </div>
+      )}
+
       {openUser && (
         <UserDialog
+          key={openUser.sessionId}
           user={openUser}
           selected={pick.includes(openUser.sessionId)}
           onClose={() => setOpenId(null)}
@@ -295,9 +308,79 @@ function UserDialog({
 }) {
   const quiz = quizView(user);
   const detail = trpc.responses.userDetail.useQuery({ sessionId: user.sessionId });
+  const resetPassword = trpc.responses.adminResetMemberPassword.useMutation();
+  const deleteUser = trpc.responses.adminDeleteUser.useMutation();
+  const utils = trpc.useUtils();
   const d = detail.data;
   const [zoomPhoto, setZoomPhoto] = useState<{ id: number; url: string } | null>(null);
   const [cardOpen, setCardOpen] = useState(false);
+  const [resetConfirm, setResetConfirm] = useState(false);
+  const [resetResult, setResetResult] = useState<{ name: string; password: string } | null>(null);
+  const [resetErr, setResetErr] = useState("");
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const [deleteErr, setDeleteErr] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [copyErr, setCopyErr] = useState("");
+  const doResetPassword = () => {
+    if (!d?.profile.id || resetPassword.isPending) return;
+    if (!resetConfirm) {
+      setResetConfirm(true);
+      setResetErr("");
+      setCopyErr("");
+      return;
+    }
+    setResetErr("");
+    setCopied(false);
+    setCopyErr("");
+    resetPassword.mutate(
+      { profileId: d.profile.id },
+      {
+        onSuccess: (res) => {
+          setResetConfirm(false);
+          setResetResult({ name: res.name, password: res.password });
+        },
+        onError: (error) => {
+          setResetConfirm(false);
+          setResetErr(trpcErrorMessage(error, "重置失败"));
+        },
+      },
+    );
+  };
+  const doDeleteUser = () => {
+    if (!d?.profile.id || deleteUser.isPending) return;
+    if (!deleteConfirm) {
+      setDeleteConfirm(true);
+      setDeleteErr("");
+      return;
+    }
+    deleteUser.mutate(
+      { profileId: d.profile.id },
+      {
+        onSuccess: () => {
+          if (selected) onToggle();
+          void utils.responses.roster.invalidate();
+          void utils.responses.dsMatchResult.invalidate();
+          onClose();
+        },
+        onError: (error) => {
+          setDeleteConfirm(false);
+          setDeleteErr(trpcErrorMessage(error, "删除失败"));
+        },
+      },
+    );
+  };
+  const copyResetPassword = async () => {
+    if (!resetResult) return;
+    setCopyErr("");
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(resetResult.password);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+      setCopyErr("复制失败，请选中密码手动复制。");
+    }
+  };
   const cardPerson: CardPerson = {
     name: user.name,
     gender: user.gender,
@@ -313,6 +396,7 @@ function UserDialog({
     photos: d?.photos ?? [],
   };
   const dp = (d?.datePrefs ?? null) as { locations?: string[]; activities?: string[]; times?: string[]; customLocation?: string; customActivity?: string } | null;
+  const mateNeeds = prefsToText(d?.preferences ?? undefined);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(18,18,18,0.45)" }} onClick={onClose}>
       <div className="w-full max-w-lg max-h-[85vh] overflow-auto rounded-3xl p-6" style={{ background: "#FFFDF6" }} onClick={(e) => e.stopPropagation()}>
@@ -359,6 +443,16 @@ function UserDialog({
         <Row label="期待" value={user.expectation} />
         <Row label="看重" value={user.value} />
 
+        {d && (
+          <div className="mt-4 rounded-2xl p-4" style={{ background: "#FBF3E3", border: "1px solid #F3ECD2" }}>
+            <p className="font-display text-sm mb-1" style={{ color: "#121212" }}>AI 总结的用户需求</p>
+            <p className="text-xs mb-2" style={{ color: "#7a7060" }}>来自用户与丘比特的对话，以及本人在「我的择偶需求」中确认的内容。</p>
+            <p className="text-sm leading-6 whitespace-pre-wrap" style={{ color: mateNeeds ? "#3d3830" : "#a3988a" }}>
+              {mateNeeds || "暂时没有记录到用户需求。"}
+            </p>
+          </div>
+        )}
+
         {/* 本周约会倾向 */}
         {d && (d.participate || dp) && (
           <div className="mt-3 rounded-xl p-3" style={{ background: d.participate ? "#EAF5EE" : "#FBF3E3" }}>
@@ -378,6 +472,71 @@ function UserDialog({
             )}
           </div>
         )}
+
+        {d && d.datePlans.length > 0 && (
+          <div className="mt-4 rounded-2xl p-4" style={{ background: "#EAF5EE", border: "1px solid #D8E9DE" }}>
+            <p className="font-display text-sm mb-2" style={{ color: "#121212" }}>已定案的约会地点</p>
+            <div className="flex flex-col gap-3">
+              {d.datePlans.map((plan) => (
+                <div key={plan.id}>
+                  <p className="text-xs mb-1" style={{ color: "#3a7d5c" }}>{plan.weekKey} · 与 {plan.partnerName}</p>
+                  <p className="text-sm font-semibold" style={{ color: "#121212" }}>{plan.merchantName}</p>
+                  {plan.merchantAddress && <p className="text-xs mt-1" style={{ color: "#5a5347" }}>{plan.merchantAddress}</p>}
+                  <p className="text-xs mt-1" style={{ color: "#5a5347" }}>
+                    {[plan.timeSlot, plan.specificTime].filter(Boolean).join(" · ") || "时间未记录"}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4 rounded-2xl p-4" style={{ background: "#FBF3E3", border: "1px solid #F3ECD2" }}>
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <p className="font-display text-sm mb-1" style={{ color: "#121212" }}>登录密码</p>
+              <p className="text-xs leading-relaxed" style={{ color: "#7a7060" }}>
+                生成新的 8 位密码；重置后旧密码不能再登录。新密码只在这里显示一次。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={doResetPassword}
+              disabled={!d?.profile.id || resetPassword.isPending}
+              className="font-display text-sm px-4 py-2 rounded-full disabled:opacity-50"
+              style={{ background: resetConfirm ? "#F97028" : "#F3ECD2", color: resetConfirm ? "#FFFDF6" : "#121212" }}
+            >
+              {resetPassword.isPending ? "重置中…" : resetConfirm ? "确认重置" : "重置密码"}
+            </button>
+          </div>
+          {resetConfirm && !resetPassword.isPending && (
+            <p className="text-xs mt-3 font-semibold" style={{ color: "#F97028" }}>
+              再点一次「确认重置」才会生效。
+            </p>
+          )}
+          {resetErr && <p className="text-sm mt-3 font-semibold" style={{ color: "#F97028" }}>{resetErr}</p>}
+          {resetResult && (
+            <div className="mt-3 rounded-xl p-3" style={{ background: "#EAF5EE" }}>
+              <p className="text-xs mb-2" style={{ color: "#3a7d5c" }}>
+                {resetResult.name} 的新密码（请立即复制发给本人）：
+              </p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <code className="font-display text-lg px-3 py-1.5 rounded-lg" style={{ background: "#FFFDF6", color: "#121212" }}>
+                  {resetResult.password}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void copyResetPassword()}
+                  className="text-sm px-4 py-2 rounded-full"
+                  style={{ background: "#3a7d5c", color: "#FFFDF6" }}
+                >
+                  {copied ? "已复制" : "复制密码"}
+                </button>
+              </div>
+              {copyErr && <p className="text-xs mt-2 font-semibold" style={{ color: "#F97028" }}>{copyErr}</p>}
+            </div>
+          )}
+        </div>
 
         <div className="mt-4 pt-4" style={{ borderTop: "1px solid #F3ECD2" }}>
           <p className="font-display text-sm mb-2" style={{ color: "#121212" }}>测评结果</p>
@@ -419,6 +578,25 @@ function UserDialog({
           >
             资料卡片 ↓
           </button>
+        </div>
+        <div className="mt-5 pt-4" style={{ borderTop: "1px solid #F3ECD2" }}>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="font-display text-sm mb-1" style={{ color: "#9a3412" }}>删除用户</p>
+              <p className="text-xs leading-relaxed" style={{ color: "#7a7060" }}>删除账号及关联配对、消息等记录，无法恢复；既有照片文件保持不变。</p>
+            </div>
+            <button
+              type="button"
+              onClick={doDeleteUser}
+              disabled={!d?.profile.id || deleteUser.isPending}
+              className="shrink-0 font-display text-sm px-4 py-2 rounded-full disabled:opacity-50"
+              style={{ background: deleteConfirm ? "#9a3412" : "#FDEAE0", color: deleteConfirm ? "#FFFDF6" : "#9a3412" }}
+            >
+              {deleteUser.isPending ? "删除中…" : deleteConfirm ? "确认永久删除" : "删除用户"}
+            </button>
+          </div>
+          {deleteConfirm && !deleteUser.isPending && <p className="text-xs mt-3 font-semibold" style={{ color: "#9a3412" }}>再点一次「确认永久删除」才会生效。</p>}
+          {deleteErr && <p className="text-sm mt-3 font-semibold" style={{ color: "#9a3412" }}>{deleteErr}</p>}
         </div>
         {cardOpen && <MatchCardDialog person={cardPerson} onClose={() => setCardOpen(false)} />}
       </div>

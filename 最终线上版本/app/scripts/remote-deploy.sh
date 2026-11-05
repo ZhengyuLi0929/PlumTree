@@ -65,6 +65,21 @@ mkdir -p "${NEW_DIR}"
 # 全新空目录里解压，天然没有「删除旧文件」的问题——这就是不用 rsync --delete 的原因
 tar xzf "${TARBALL}" -C "${NEW_DIR}"
 
+# 双产物边界：prod 只准使用独立的 dist-prod，绝不复用 staging dist。
+if [ "${TARGET}" = "prod" ]; then
+  bash "${NEW_DIR}/scripts/verify-prod-artifact.sh" "${NEW_DIR}/dist-prod"
+  rm -rf "${NEW_DIR}/dist"
+  mv "${NEW_DIR}/dist-prod" "${NEW_DIR}/dist"
+else
+  test -f "${NEW_DIR}/dist/boot.js"
+  grep -q -F "memberSimStart" "${NEW_DIR}/dist/boot.js"
+fi
+
+# 权限必须在切换前修好：nginx（www-data）需要能进入目录并读静态文件。
+# 打包机 umask 077 会让 tar 带来 700 目录；不能等健康检查后再补权限。
+chmod 755 "${NEW_DIR}"
+chmod -R a+rX "${NEW_DIR}" 2>/dev/null || true
+
 # ---------- 记录旧版本（回滚用） ----------
 PREVIOUS=""
 if [ -L "${CURRENT}" ]; then
@@ -81,16 +96,20 @@ mv -T "${CURRENT}.tmp" "${CURRENT}"
 echo "==> 重启 ${SERVICE}"
 sudo systemctl restart "${SERVICE}"
 
+HEALTH_FILE=$(mktemp "/tmp/tz-health-${TARGET}-${VERSION}-XXXXXX.json")
 HEALTH_OK=0
 for i in $(seq 1 15); do
   sleep 2
-  if curl -sf --max-time 5 "http://127.0.0.1:${PORT}/api/health" > /tmp/tz-health.json 2>/dev/null; then
+  # 不只看 HTTP 200：还必须返回正确环境和本次版本，防止健康请求落到错误站点。
+  if curl -sf --max-time 5 "http://127.0.0.1:${PORT}/api/health" > "$HEALTH_FILE" 2>/dev/null \
+    && node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[3],"utf8"));const [target,version]=process.argv.slice(1,3);if(!j.ok||j.env!==target||j.buildId!==version)process.exit(1)' "${TARGET}" "${VERSION}" "$HEALTH_FILE" 2>/dev/null; then
     HEALTH_OK=1
     break
   fi
 done
 
 if [ "$HEALTH_OK" != "1" ]; then
+  rm -f "$HEALTH_FILE"
   echo "❌ 健康检查失败（30 秒内服务没起来）"
   if [ -n "$PREVIOUS" ] && [ -d "$PREVIOUS" ]; then
     echo "==> 自动回滚到 ${PREVIOUS}"
@@ -104,7 +123,8 @@ if [ "$HEALTH_OK" != "1" ]; then
   exit 1
 fi
 
-echo "==> 健康检查通过：$(cat /tmp/tz-health.json)"
+echo "==> 健康检查通过：$(cat "$HEALTH_FILE")"
+rm -f "$HEALTH_FILE"
 
 # ---------- 照片数量复核（防呆：发布前后必须一致） ----------
 if [ -d "$PHOTOS_DIR" ]; then
@@ -117,19 +137,13 @@ if [ -d "$PHOTOS_DIR" ]; then
   echo "==> 照片复核一致（${PHOTO_COUNT_AFTER} 个）✅"
 fi
 
-# ---------- 权限：nginx（www-data）需要能进入目录并读静态文件 ----------
-# 整棵 release 目录统一 a+rX：打包机的 umask 可能是 077（目录 700 会被 tar 原样带过来，
-# 只 chmod dist 不够——上级目录 700 一样把 nginx 挡在门外，线上真实踩过这个坑）
-chmod 755 "${NEW_DIR}"
-chmod -R a+rX "${NEW_DIR}" 2>/dev/null || true
-
 # ---------- 清理旧 release：只保留最近 5 个（只清理 releases/ 内部，绝不碰别处） ----------
 cd "${RELEASES}"
 ls -1t | tail -n +6 | while read -r old; do
   # 再保险：绝不删除 current 正指向的目录
   if [ "${RELEASES}/${old}" != "$(readlink -f "${CURRENT}")" ]; then
     echo "==> 清理旧版本 ${old}"
-    rm -rf "${RELEASES:?}/${old}"
+    sudo rm -rf "${RELEASES:?}/${old}"
   fi
 done
 

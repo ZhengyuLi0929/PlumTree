@@ -76,7 +76,9 @@ const DDL = [
     answers text NOT NULL,
     rankings text NOT NULL,
     timings text NOT NULL,
-    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+    profile_id bigint unsigned NULL,
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_responses_v3_profile_id (profile_id)
   )`,
   `CREATE TABLE IF NOT EXISTS profiles (
     id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -103,6 +105,7 @@ const DDL = [
     date_prefs text,
     ai_persona text,
     sim_date varchar(10),
+    merged_into_profile_id bigint unsigned NULL,
     created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`,
   `CREATE TABLE IF NOT EXISTS otp_codes (
@@ -327,6 +330,8 @@ export async function ensureTable() {
       `ALTER TABLE matches ADD COLUMN wechat_man_reply varchar(8)`,
       `ALTER TABLE matches ADD COLUMN wechat_woman_reply varchar(8)`,
       `ALTER TABLE matches ADD COLUMN wechat_exchanged_at timestamp NULL`,
+      `ALTER TABLE profiles ADD COLUMN merged_into_profile_id bigint unsigned NULL`,
+      `ALTER TABLE responses_v3 ADD COLUMN profile_id bigint unsigned NULL`,
     ];
     for (const sql of alters) {
       try {

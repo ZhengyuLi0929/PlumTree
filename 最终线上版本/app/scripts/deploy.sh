@@ -8,13 +8,14 @@
 #   ./scripts/deploy.sh prod --skip-staging-check   # 紧急旁路（见下）
 #
 # 流程（写死，不允许自由发挥）：
-#   1. 本地构建：npm run build + npm run build:ops
+#   1. 强制本地门禁：npm run check + npm run test:all，失败则不构建、不上传。
+#   2. 本地构建：npm run build + npm run build:ops
 #      （前端打包 + 后端整体打包成 dist/boot.js，服务器上零 npm install、零构建）
-#   2. 生成版本号（时间戳+内容哈希），写入 dist/BUILD_ID
-#   3. 部署 prod 前强制检查：staging 正在运行的版本必须 == 本地刚构建的版本，
-#      否则拒绝上线——「先在测试环境验证，再一键上线」是纪律，不是建议。
-#      只有线上着火、staging 又恰好不可用时，才允许 --skip-staging-check 旁路。
-#   4. 打包 tar（排除 node_modules/.git/.env/data/match_data/种子密码 CSV 等），
+#   3. 生成版本号（时间戳+内容哈希），写入 dist/BUILD_ID
+#   4. 部署 prod 前强制检查：staging 正在运行同一内容版本，且已有该版本的人工验收记录。
+#      验收人在 https://staging.deskcupid.com/deploy-check 实际测试后点击「通过」。
+#      小团队暂时保留 --skip-staging-check 作为紧急旁路，使用它会同时跳过版本和验收检查。
+#   5. 打包 tar（排除 node_modules/.git/.env/data/match_data/种子密码 CSV/含密钥文档等），
 #      scp 到服务器 /tmp，再 ssh 执行 scripts/remote-deploy.sh 完成切换。
 #      真正的解压、切换、健康检查、回滚逻辑都在 remote-deploy.sh 里（随代码版本化）。
 #
@@ -51,42 +52,62 @@ fi
 # 切到项目根目录（本脚本位于 scripts/ 下）
 cd "$(dirname "$0")/.."
 
-echo "==> [1/6] 本地构建（vite + esbuild 全量打包）"
-npm run build
-npm run build:ops
+echo "==> [1/7] 强制类型检查与完整回归测试"
+npm run check
+npm run test:all
 
-echo "==> [2/6] 生成版本号"
-# 版本号 = 时间戳 + dist 内容哈希前 8 位（同一份代码构建出的版本号后缀相同，便于核对）
-DIST_HASH=$(find dist -type f -not -name BUILD_ID | sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-8)
+echo "==> [2/7] 本地构建 staging / prod 双产物并检查物理隔离"
+npm run build:pair
+npm run build:ops
+bash scripts/verify-prod-artifact.sh dist-prod
+# staging 必须仍含测试能力，防止误把两个目标都构建成 prod。
+grep -R -q -F "memberSimStart" dist/boot.js
+grep -R -q -F "/api/staging-auth" dist/boot.js
+
+echo "==> [3/7] 生成版本号"
+# 同一版本号同时绑定 staging dist 与 prod dist-prod，验收不可只覆盖其中一套。
+DIST_HASH=$(find dist dist-prod -type f -not -name BUILD_ID | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-8)
 VERSION="$(date +%Y%m%d-%H%M%S)-${DIST_HASH}"
 echo "${VERSION}" > dist/BUILD_ID
+echo "${VERSION}" > dist-prod/BUILD_ID
 echo "    版本: ${VERSION}"
 
-# ---------- prod 强制关卡：staging 必须已经跑着同一份代码 ----------
+# ---------- prod 强制关卡：staging 同版本 + 该版本已人工验收 ----------
 if [ "$TARGET" = "prod" ] && [ "$SKIP_STAGING_CHECK" != "1" ]; then
-  echo "==> [3/6] 检查测试环境是否已验证同一版本"
-  STAGING_BUILD=$(curl -sf --max-time 10 "${STAGING_URL}/api/health" | grep -o '"buildId":"[^"]*"' | cut -d'"' -f4 || true)
+  echo "==> [4/7] 检查测试环境版本与人工验收记录"
+  # 通过服务器本机读取健康信息，不依赖公网域名，也不会被 staging Basic Auth 阻断。
+  STAGING_HEALTH=$(ssh "${SERVER}" "curl -sf --max-time 10 http://127.0.0.1:3100/api/health" 2>/dev/null || true)
+  STAGING_BUILD=$(printf '%s' "${STAGING_HEALTH}" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);if(!j.ok||j.env!=="staging")process.exit(1);process.stdout.write(j.buildId)}catch{process.exit(1)}})' 2>/dev/null || true)
   if [ -z "${STAGING_BUILD}" ]; then
-    echo "❌ 连不上测试环境（${STAGING_URL}）。"
-    echo "   如果测试环境还没搭好：先在服务器上跑一次 scripts/server-bootstrap.sh。"
-    echo "   如果确实紧急（线上着火），加 --skip-staging-check 旁路本检查。"
+    echo "❌ 无法确认 staging 服务健康，或健康接口返回的不是 staging 环境。"
+    echo "   紧急情况下可按团队约定加 --skip-staging-check 旁路。"
     exit 1
   fi
-  # 比对哈希后缀：时间戳必然不同（两次构建），内容哈希相同才算同一份代码
+
+  # 比对哈希后缀：时间戳必然不同（两次构建），内容哈希相同才算同一批代码。
   LOCAL_HASH="${VERSION##*-}"
   STAGING_HASH="${STAGING_BUILD##*-}"
   if [ "${LOCAL_HASH}" != "${STAGING_HASH}" ]; then
     echo "❌ 测试环境跑的版本（${STAGING_BUILD}）和本地构建（${VERSION}）内容不一致。"
-    echo "   请先 ./scripts/deploy.sh staging，在测试环境验证通过后再上 prod。"
-    echo "   紧急情况下用 --skip-staging-check 旁路。"
+    echo "   请先 ./scripts/deploy.sh staging，再在测试环境验收。"
     exit 1
   fi
   echo "    ✅ 测试环境版本一致（内容哈希 ${STAGING_HASH}）"
+
+  # 验收文件由 staging 的 /deploy-check 页面写入，记录与内容哈希绑定。
+  APPROVAL_JSON=$(ssh "${SERVER}" "cat /opt/tongzhuo-staging-data/deploy-approval.json 2>/dev/null" || true)
+  APPROVAL_INFO=$(printf '%s' "${APPROVAL_JSON}" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s);if(a.buildHash!==process.argv[1]||!a.approvedBy||!a.approvedAt||Number.isNaN(Date.parse(a.approvedAt)))process.exit(1);process.stdout.write(`${a.approvedBy}（${a.authUser||"unknown"}）@ ${a.approvedAt}`)}catch{process.exit(1)}})' "${LOCAL_HASH}" 2>/dev/null || true)
+  if [ -z "${APPROVAL_INFO}" ]; then
+    echo "❌ 当前内容版本没有有效的 staging 人工验收记录。"
+    echo "   请打开 ${STAGING_URL}/deploy-check，实际测试后点击「通过本次版本验收」。"
+    exit 1
+  fi
+  echo "    ✅ 人工验收记录：${APPROVAL_INFO}"
 else
-  echo "==> [3/6] （staging 部署或已旁路）跳过版本一致性检查"
+  echo "==> [4/7] （staging 部署或已旁路）跳过生产版本与验收检查"
 fi
 
-echo "==> [4/6] 打包"
+echo "==> [5/7] 打包"
 TARBALL="/tmp/tongzhuo-${VERSION}.tar.gz"
 # 排除清单（写死，锚定在包根目录 ./ 下，防止误伤 src/data 等同名目录）：
 #   node_modules  —— 服务器零依赖，后端已整体打包进 dist/boot.js
@@ -100,24 +121,26 @@ tar czf "${TARBALL}" \
   --exclude=./.env \
   --exclude=./data \
   --exclude=./match_data \
+  --exclude=./DEPLOY.md \
   --exclude="./种子用户初始密码_2026-10-12.csv" \
   --exclude=./.DS_Store \
   --exclude=./tsconfig.tsbuildinfo \
   .
 echo "    包大小: $(du -h "${TARBALL}" | cut -f1)"
 
-echo "==> [5/6] 上传到服务器"
+echo "==> [6/7] 上传到服务器"
 scp "${TARBALL}" "${SERVER}:/tmp/"
 # 远端执行脚本也随包版本化：先从 tar 里解出 remote-deploy.sh，再以它为准执行
 ssh "${SERVER}" "tar xzf /tmp/tongzhuo-${VERSION}.tar.gz -O ./scripts/remote-deploy.sh > /tmp/remote-deploy-${VERSION}.sh && chmod +x /tmp/remote-deploy-${VERSION}.sh"
 
-echo "==> [6/6] 服务器端切换（解压 → 原子切换 → 健康检查 → 失败自动回滚）"
+echo "==> [7/7] 服务器端切换（解压 → 原子切换 → 健康检查 → 失败自动回滚）"
 ssh "${SERVER}" "bash /tmp/remote-deploy-${VERSION}.sh ${TARGET} ${VERSION} /tmp/tongzhuo-${VERSION}.tar.gz"
 
 echo ""
 echo "✅ 部署完成：${TARGET} ← ${VERSION}"
 if [ "$TARGET" = "staging" ]; then
-  echo "   请到 ${STAGING_URL} 验证；确认没问题后运行 ./scripts/deploy.sh prod 上线。"
+  echo "   请到 ${STAGING_URL} 验证，并在 ${STAGING_URL}/deploy-check 提交验收。"
+  echo "   当前版本验收通过后，再运行 ./scripts/deploy.sh prod 上线。"
 else
   echo "   线上地址：${PROD_URL}"
 fi

@@ -30,7 +30,7 @@ export default function MeProfile() {
         />
       </div>
       <PhotoWall photos={data.photos ?? []} preview={preview} />
-      <ProfileCard p={p} preview={preview} />
+      <ProfileCard p={p} preview={preview} photoCount={(data.photos ?? []).length} />
       <MateNeedsCard facts={data.chatFacts} preview={preview} />
     </BetaOnly>
   );

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { trpcErrorMessage } from "@/lib/errors";
+import { SimulationToolbar } from "@/components/SimulationToolbar";
 import MatchCardEmbed from "@/components/MatchCardEmbed";
 import type { CardPerson } from "@/lib/matchCard";
 import { fmtMsgTime, PaperPlane, specificTimeOptions, TimeWheel, Toast, type Photo } from "./_shared";
@@ -33,14 +34,117 @@ type MatchInfo = {
   noteOpen: boolean;
   /** true = 当前处于见面窗口，纸条不限量 */
   meetingOpen: boolean;
+  unlimitedNotes: boolean;
+  unlimitedReason: "retained" | "location" | "meeting" | null;
   /** true = 参加了本周匹配但本周没有合适的约会对象（配对已发放，自己轮空） */
   unmatchedNotice: boolean;
+  retainLast: { available: boolean; open: boolean; hasChosen: boolean; myChoice: boolean; partnerChoice: boolean; mutual: boolean };
+  timeline: {
+    serverDate: string; currentStage: number; currentText: string; action: "date" | "chat" | "review" | null; secondaryAction: "date" | null;
+    steps: { title: string; range: string; status: "done" | "current" | "upcoming" }[];
+  };
   sim: { date: string; label: string; dow: number } | null;
 };
 
 const MATCH_STATE_TEXT: Record<string, string> = {
   sent: "已空投", chatting: "传话中", confirmed: "已确认见面", dating: "约会进行中", declined: "本周不见面",
 };
+
+function WeeklyTimeline({ timeline }: { timeline: MatchInfo["timeline"] }) {
+  const action = timeline.action === "date"
+    ? { label: "去确认本周安排", href: "/me/date" }
+    : timeline.action === "chat"
+      ? { label: "去我的信箱", href: "/me/chat" }
+      : timeline.action === "review"
+        ? { label: "去约会回访", href: "#weekly-feedback" }
+        : null;
+  return (
+    <section className="rounded-3xl px-5 py-5 sm:px-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }} aria-labelledby="weekly-timeline-title">
+      <div className="flex items-baseline justify-between gap-3 mb-4">
+        <h2 id="weekly-timeline-title" className="font-display text-lg" style={{ color: "#121212" }}>本周进行到哪了</h2>
+        <span className="text-[11px] shrink-0" style={{ color: "#a3988a" }}>按北京时间推进</span>
+      </div>
+      <ol className="mb-4">
+        {timeline.steps.map((step, index) => {
+          const current = step.status === "current";
+          const done = step.status === "done";
+          return (
+            <li key={step.title} className="relative flex gap-3 pb-3 last:pb-0" aria-current={current ? "step" : undefined}>
+              {index < timeline.steps.length - 1 && <span className="absolute left-[11px] top-6 bottom-0 w-px" style={{ background: done ? "#8DB9A2" : "#E8DCC0" }} />}
+              <span className="relative z-10 mt-0.5 flex w-[23px] h-[23px] shrink-0 items-center justify-center rounded-full text-[11px] font-bold"
+                style={{ background: current ? "#F97028" : done ? "#3A7D5C" : "#F3ECD2", color: current || done ? "#FFFDF6" : "#A3988A", border: current ? "2px solid #FFD4BD" : "2px solid transparent" }}>
+                {done ? "✓" : index + 1}
+              </span>
+              <div className="min-w-0 flex-1 flex items-baseline justify-between gap-2">
+                <p className="text-sm" style={{ color: current ? "#121212" : "#7A7060", fontWeight: current ? 700 : 500 }}>{step.title}</p>
+                <p className="text-[11px] shrink-0" style={{ color: current ? "#F97028" : "#A3988A" }}>{step.range}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="rounded-2xl px-4 py-3" style={{ background: "#FFF1E8" }}>
+        <p className="text-xs font-semibold mb-1" style={{ color: "#F97028" }}>现在 · {timeline.steps[timeline.currentStage]?.title}</p>
+        <p className="text-sm leading-relaxed" style={{ color: "#5A5347" }}>{timeline.currentText}</p>
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
+          {action && (
+            action.href.startsWith("#") ? (
+              <a href={action.href} className="inline-block mt-2 text-xs font-semibold underline underline-offset-4" style={{ color: "#F97028" }}>{action.label} →</a>
+            ) : (
+              <Link to={{ pathname: action.href, search: window.location.search }} className="inline-block mt-2 text-xs font-semibold underline underline-offset-4" style={{ color: "#F97028" }}>{action.label} →</Link>
+            )
+          )}
+          {timeline.secondaryAction === "date" && (
+            <Link to={{ pathname: "/me/date", search: window.location.search }} className="inline-block mt-2 text-xs font-semibold underline underline-offset-4" style={{ color: "#F97028" }}>去确认本周约会 →</Link>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function RetainLastMatchCard({ value }: { value: MatchInfo["retainLast"] }) {
+  const utils = trpc.useUtils();
+  const mutation = trpc.responses.memberSetKeepLastMatch.useMutation();
+  const [error, setError] = useState("");
+  if (!value.available || !value.open) return null;
+  const choose = (keep: boolean) => {
+    if (value.hasChosen || mutation.isPending) return;
+    setError("");
+    mutation.mutate({ keep }, {
+      onSuccess: (result) => {
+        if (!result.ok) return setError(result.error ?? "保存失败");
+        void utils.responses.memberMatchInfo.invalidate();
+        void utils.responses.memberMe.invalidate();
+      },
+      onError: (e) => setError(trpcErrorMessage(e, "保存失败")),
+    });
+  };
+  return (
+    <section className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
+      <p className="font-display text-lg mb-1" style={{ color: "#121212" }}>想和上周同桌继续聊聊吗？</p>
+      <p className="text-sm leading-relaxed mb-4" style={{ color: "#7A7060" }}>
+        周一、周二可以选择「保留上周同桌」。只有你们双方都选择，本周才会继续配对；成功后小纸条不限量。选择提交后不能更改。
+      </p>
+      <div className="grid grid-cols-2 gap-2">
+        <button type="button" aria-pressed={value.hasChosen && value.myChoice} disabled={mutation.isPending || value.hasChosen} onClick={() => choose(true)}
+          className="rounded-full px-3 py-3 text-sm font-semibold disabled:opacity-50"
+          style={{ background: value.myChoice ? "#F97028" : "#FFF1E8", color: value.myChoice ? "#FFFDF6" : "#F97028", border: "2px solid #F97028" }}>
+          {value.myChoice ? "✓ 我想保留" : "保留上周同桌"}
+        </button>
+        <button type="button" aria-pressed={value.hasChosen && !value.myChoice} disabled={mutation.isPending || value.hasChosen} onClick={() => choose(false)}
+          className="rounded-full px-3 py-3 text-sm font-semibold disabled:opacity-50"
+          style={{ background: value.hasChosen && !value.myChoice ? "#F3ECD2" : "#FFFDF6", color: "#7A7060", border: "2px solid #E8DCC0" }}>
+          {value.hasChosen && !value.myChoice ? "✓ 本周重新匹配" : "本周重新匹配"}
+        </button>
+      </div>
+      <p className="text-xs mt-3 leading-relaxed" aria-live="polite" style={{ color: value.mutual ? "#3A7D5C" : "#A3988A" }}>
+        {value.mutual ? "你们都选择了保留。本周将优先生成原同桌配对，管理员确认发送后可见。" : value.hasChosen ? (value.myChoice ? (value.partnerChoice ? "TA 也选择了保留。选择已锁定，不能更改。" : "已记下你的选择，等待 TA 的选择。选择已锁定，不能更改。") : "已选择本周重新匹配。选择已锁定，不能更改。") : "请选择本周安排，提交后不能更改。"}
+      </p>
+      {error && <p className="text-sm mt-2" role="alert" style={{ color: "#9A3412" }}>{error}</p>}
+    </section>
+  );
+}
 
 function MatchmakerLive({ view }: { view: "card" | "chat" }) {
   const utils = trpc.useUtils();
@@ -56,6 +160,13 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatBoxRef = useRef<HTMLDivElement | null>(null);
   const notesBoxRef = useRef<HTMLDivElement | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    const input = noteInputRef.current;
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = `${Math.min(Math.max(input.scrollHeight, 46), 160)}px`;
+  }, [note]);
   const flash = (m: string) => {
     setToast(m);
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -72,16 +183,12 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
     notesBoxRef.current?.scrollTo({ top: notesBoxRef.current.scrollHeight });
   }, [noteCount]);
 
-  const simNext = trpc.responses.memberSimNextDay.useMutation();
-  const simReset = trpc.responses.memberSimReset.useMutation();
-
   const data = info.data as MatchInfo | undefined;
   const dow = data?.sim ? data.sim.dow : cstDow();
   // 周一、周二（含模拟周二）：本周配对还没空投，不展示任何对象信息——推荐语周三见，照片资料周五解锁
   const earlyWeek = dow === 1 || dow === 2;
   // 小纸条开关以后端为准：周三至周五每天一条；敲定见面后，见面时间段前后半小时不限量
   const noteOpen = data?.noteOpen ?? [3, 4, 5].includes(dow);
-  const meetingOpen = data?.meetingOpen ?? false;
   const feedbackOpen = FEEDBACK_DOWS.includes(dow);
 
   const submitNote = () => {
@@ -121,34 +228,7 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
 
   return (
     <>
-      {/* 模拟器工具条（灰度内测） */}
-      {data?.sim && (
-        <div className="rounded-2xl p-4 mb-4 flex items-center justify-between gap-3 flex-wrap" style={{ background: "#121212" }}>
-          <p className="font-display text-sm" style={{ color: "#F3ECD2" }}>
-            ⏱ 模拟中 · 今天是{data.sim.label}
-          </p>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => simNext.mutate(undefined, { onSuccess: () => void utils.responses.memberMatchInfo.invalidate() })}
-              disabled={simNext.isPending}
-              className="text-xs font-semibold px-4 py-2 rounded-full disabled:opacity-50"
-              style={{ background: "#F97028", color: "#FFFDF6" }}
-            >
-              进入下一天 →
-            </button>
-            <button
-              type="button"
-              onClick={() => simReset.mutate(undefined, { onSuccess: () => { void utils.responses.memberMatchInfo.invalidate(); void utils.responses.memberInvites.invalidate(); void utils.responses.memberDateOptions.invalidate(); } })}
-              disabled={simReset.isPending}
-              className="text-xs font-semibold px-4 py-2 rounded-full disabled:opacity-50"
-              style={{ background: "rgba(255,253,246,0.15)", color: "#F3ECD2" }}
-            >
-              ↺ 重置到周二
-            </button>
-          </div>
-        </div>
-      )}
+      {__STAGING_BUILD__ && data && <SimulationToolbar sim={data.sim} onError={flash} />}
 
       {info.error && (
         <p className="text-sm mb-3 rounded-xl p-3" style={{ background: "#FDEAE0", color: "#9a3412" }}>
@@ -158,6 +238,8 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
 
       {view === "card" ? (
       <>
+      {data?.timeline && <WeeklyTimeline timeline={data.timeline} />}
+      {earlyWeek && data?.retainLast && <RetainLastMatchCard value={data.retainLast} />}
       {/* 周一/周二：配对还没影儿（真实日期和模拟周二都走这里；服务端这时也不会返回配对） */}
       {earlyWeek && (
         <div className="rounded-3xl p-8 mb-4 text-center animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
@@ -276,7 +358,7 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
       )}
 
       {/* 约会回访：星级 + 改进意见 */}
-      <div className="rounded-3xl p-6 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
+      <div id="weekly-feedback" className="rounded-3xl p-6 animate-pop scroll-mt-6" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
         <h2 className="font-display text-lg mb-1" style={{ color: "#121212" }}>约会回访</h2>
         <p className="text-xs mb-3" style={{ color: "#a3988a" }}>周一、周二开放，说说上周末的约会怎么样。</p>
         {feedbackOpen ? (
@@ -328,7 +410,7 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
       <div className="rounded-3xl p-6 mb-4 animate-pop" style={{ background: "#FFFDF6", boxShadow: "0 6px 24px rgba(18,18,18,0.06)" }}>
         <h2 className="font-display text-lg mb-1" style={{ color: "#121212" }}>递小纸条</h2>
         <p className="text-xs mb-3" style={{ color: "#a3988a" }}>
-          周三到周五，每天可以给 TA 递一张小纸条；约好见面后，约定见面时间的前后半小时不限量开放，方便敲定碰头细节。
+          周三到周五每天一张；双方确定见面地点、选择保留同桌，或到了约定见面前后半小时，小纸条都会不限量。
         </p>
         {data?.match ? (
           <>
@@ -336,7 +418,7 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
               <div ref={notesBoxRef} className="flex flex-col gap-2 mb-3 max-h-96 overflow-auto">
                 {data.notes.map((n) => (
                   <div key={n.id} className={`max-w-[85%] ${n.fromMe ? "self-end" : "self-start"}`}>
-                    <div className={`text-sm rounded-2xl px-4 py-2.5 ${n.fromMe ? "rounded-br-sm" : "rounded-bl-sm"}`}
+                    <div className={`text-sm rounded-2xl px-4 py-2.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${n.fromMe ? "rounded-br-sm" : "rounded-bl-sm"}`}
                       style={{ background: n.fromMe ? "#F97028" : "#F3ECD2", color: n.fromMe ? "#FFFDF6" : "#121212" }}>
                       {n.content}
                     </div>
@@ -348,28 +430,34 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
               </div>
             )}
             {noteOpen ? (
-              meetingOpen || data.quotaLeft > 0 ? (
+              data.unlimitedNotes || data.quotaLeft > 0 ? (
                 <>
-                  {meetingOpen && (
+                  {data.unlimitedNotes && (
                     <p className="text-xs mb-2 rounded-xl p-2" style={{ background: "#EAF5EE", color: "#3a7d5c" }}>
-                      约定见面时间的前后半小时，小纸条不限量——几点到、在哪碰头、怎么认出彼此，趁现在敲定～
+                      {data.unlimitedReason === "retained"
+                        ? "你们选择了保留上周同桌，本周小纸条不限量，接着慢慢聊吧～"
+                        : data.unlimitedReason === "location"
+                          ? "见面时间和地点都定好了，小纸条已不限量，碰头细节随时沟通～"
+                          : "约定见面时间的前后半小时，小纸条不限量——几点到、在哪碰头、怎么认出彼此，趁现在敲定～"}
                     </p>
                   )}
-                  <div className="flex gap-2">
-                  <input
-                    className="flex-1 px-4 py-3 rounded-xl text-sm outline-none"
-                    style={{ background: "#F3ECD2", color: "#121212" }}
+                  <div className="flex items-end gap-2">
+                  <textarea
+                    ref={noteInputRef}
+                    rows={1}
+                    className="flex-1 min-w-0 px-4 py-3 rounded-xl text-sm outline-none leading-relaxed overflow-y-auto"
+                    style={{ background: "#F3ECD2", color: "#121212", resize: "none", minHeight: 46, maxHeight: 160 }}
                     placeholder="写一句给对方的话…"
+                    aria-label="小纸条内容，Enter 换行，点击按钮发送"
                     value={note}
                     maxLength={300}
                     onChange={(e) => setNote(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submitNote(); }}
                   />
                   <button
                     type="button"
                     onClick={submitNote}
                     disabled={sendNote.isPending || !note.trim()}
-                    className="font-display text-sm px-5 rounded-full disabled:opacity-50 transition-all hover:scale-105"
+                    className="font-display text-sm px-4 sm:px-5 h-[46px] shrink-0 rounded-full disabled:opacity-50 transition-all hover:scale-105"
                     style={{ background: "#F97028", color: "#FFFDF6" }}
                     aria-label="递出小纸条"
                   >
@@ -378,12 +466,13 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
                     )}
                   </button>
                   </div>
+                  <p className="text-[11px] mt-1.5" style={{ color: "#A3988A" }}>Enter 换行 · 点击按钮发送 · 最多 300 字</p>
                 </>
               ) : (
                 <p className="text-sm" style={{ color: "#a3988a" }}>今天的小纸条额度用完啦，明天再来。</p>
               )
             ) : (
-              <p className="text-sm" style={{ color: "#a3988a" }}>小纸条一般在周三到周五开放；约好见面后，会在约定见面时间的前后半小时额外开放。</p>
+              <p className="text-sm" style={{ color: "#a3988a" }}>小纸条一般在周三到周五开放；双方确定见面地点、选择保留同桌，或到了约定见面前后半小时，会额外不限量开放。</p>
             )}
           </>
         ) : (
@@ -444,10 +533,10 @@ function MatchmakerLive({ view }: { view: "card" | "chat" }) {
             className="flex-1 px-4 py-3 rounded-xl text-sm outline-none"
             style={{ background: "#F3ECD2", color: "#121212" }}
             placeholder="和丘比特说点什么…"
+            aria-label="和丘比特的对话内容，点击按钮发送"
             value={chatText}
             maxLength={500}
             onChange={(e) => setChatText(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submitChat(); }}
           />
           <button
             type="button"
@@ -486,7 +575,7 @@ type DateOpts =
       merchants: MerchantOpt[];
       time: { slots: string[]; noOverlap: boolean };
     };
-type InviteRow = { id: number; fromMe: boolean; merchant: string; timeSlot: string; specificTime: string | null; signal: string | null; status: string };
+type InviteRow = { id: number; fromMe: boolean; merchant: string; merchantAddress: string | null; timeSlot: string; specificTime: string | null; signal: string | null; status: string };
 
 /** 自己填地点的选项 id（商家列表之外的固定项） */
 const CUSTOM_PLACE = -1;
@@ -814,11 +903,11 @@ function DatePlanFlow({ match, dow }: { match: NonNullable<MatchInfo["match"]>; 
               <p className="text-xs mb-3" style={{ color: "rgba(255,253,246,0.8)" }}>（{opts.locked.timeSlot}）</p>
             )}
             <div className="rounded-xl px-4 py-3 mb-2" style={{ background: "rgba(255,253,246,0.16)" }}>
-              <p className="text-sm font-semibold leading-relaxed" style={{ color: "#FFFDF6" }}>
+              <p className="text-sm font-semibold leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]" style={{ color: "#FFFDF6" }}>
                 📍 {lockedMerchant?.name ?? "定好的商家"}
               </p>
               {lockedMerchant?.address && (
-                <p className="text-xs mt-1 leading-relaxed" style={{ color: "rgba(255,253,246,0.85)" }}>{lockedMerchant.address}</p>
+                <p className="text-xs mt-1 leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]" style={{ color: "rgba(255,253,246,0.85)" }}>{lockedMerchant.address}</p>
               )}
             </div>{opts.locked.signal && (
               <p className="text-sm leading-relaxed mb-2" style={{ color: "#FFFDF6" }}>🔑 暗号：{opts.locked.signal}</p>
@@ -834,9 +923,9 @@ function DatePlanFlow({ match, dow }: { match: NonNullable<MatchInfo["match"]>; 
       {!opts?.ok || opts.locked ? null : incoming ? (
         <div className="rounded-2xl p-4 mb-3" style={{ background: "#EAF5EE" }}>
           <p className="font-display text-base mb-1" style={{ color: "#121212" }}>叮咚！TA 发来一个约会邀请 ✉️</p>
-          <p className="text-sm mb-1" style={{ color: "#3d3830" }}>
-            {incoming.timeSlot}{incoming.specificTime ? ` ${incoming.specificTime}` : ""} · {incoming.merchant}
-          </p>
+          <p className="text-sm mb-1" style={{ color: "#3d3830" }}>{incoming.timeSlot}{incoming.specificTime ? ` ${incoming.specificTime}` : ""}</p>
+          <p className="text-sm mb-1 font-semibold leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]" style={{ color: "#3d3830" }}>📍 {incoming.merchant}</p>
+          {incoming.merchantAddress && <p className="text-xs mb-1 leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]" style={{ color: "#5A5347" }}>{incoming.merchantAddress}</p>}
           {incoming.signal && <p className="text-sm mb-1" style={{ color: "#3d3830" }}>暗号：{incoming.signal}</p>}
           <div className="flex gap-2 mt-3">
             <button onClick={() => doAnswer(incoming.id, true)} disabled={answer.isPending}
@@ -854,19 +943,23 @@ function DatePlanFlow({ match, dow }: { match: NonNullable<MatchInfo["match"]>; 
       {/* 等待对方 */}
       {opts?.ok && !opts.locked && outgoing && (
         <div className="rounded-2xl p-4 mb-3" style={{ background: "#FBF3E3" }}>
-          <p className="text-sm" style={{ color: "#3d3830" }}>
-            你的邀请（{outgoing.timeSlot}{outgoing.specificTime ? ` ${outgoing.specificTime}` : ""} · {outgoing.merchant}）正在等 TA 回复～
-            {weekend && <span style={{ color: "#9a3412" }}> 都周末啦 TA 还没回，时间有点紧，做好这周转下周的心理准备哦。</span>}
-          </p>
+          <div className="text-sm" style={{ color: "#3d3830" }}>
+            <p className="mb-1">你的邀请（{outgoing.timeSlot}{outgoing.specificTime ? ` ${outgoing.specificTime}` : ""}）正在等 TA 回复～</p>
+            <p className="font-semibold leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]">📍 {outgoing.merchant}</p>
+            {outgoing.merchantAddress && <p className="text-xs mt-1 leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]">{outgoing.merchantAddress}</p>}
+            {weekend && <p className="mt-1" style={{ color: "#9a3412" }}>都周末啦 TA 还没回，时间有点紧，做好这周转下周的心理准备哦。</p>}
+          </div>
         </div>
       )}
 
       {/* TA 婉拒了我的邀请 */}
       {opts?.ok && !opts.locked && !outgoing && !incoming && rejectedOut && (
         <div className="rounded-2xl p-4 mb-3" style={{ background: "#FDEAE0" }}>
-          <p className="text-sm" style={{ color: "#9a3412" }}>
-            TA 婉拒了你上一版邀请（{rejectedOut.timeSlot}{rejectedOut.specificTime ? ` ${rejectedOut.specificTime}` : ""} · {rejectedOut.merchant}）。别气馁，换个时间或地方再发一版～
-          </p>
+          <div className="text-sm" style={{ color: "#9a3412" }}>
+            <p className="mb-1">TA 婉拒了你上一版邀请（{rejectedOut.timeSlot}{rejectedOut.specificTime ? ` ${rejectedOut.specificTime}` : ""}）。别气馁，换个时间或地方再发一版～</p>
+            <p className="leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]">📍 {rejectedOut.merchant}</p>
+            {rejectedOut.merchantAddress && <p className="text-xs mt-1 leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere]">{rejectedOut.merchantAddress}</p>}
+          </div>
         </div>
       )}
 
@@ -882,13 +975,14 @@ function DatePlanFlow({ match, dow }: { match: NonNullable<MatchInfo["match"]>; 
           <div className="flex flex-col gap-1.5 mb-3">
             {opts.merchants.slice(0, 6).map((m) => (
               <button key={m.id} type="button" onClick={() => setMerchantId(m.id)}
-                className="text-left px-4 py-2.5 rounded-xl text-sm transition-all"
+                className="w-full text-left px-4 py-3 rounded-xl text-sm leading-relaxed whitespace-normal break-words [overflow-wrap:anywhere] transition-all"
                 style={{
                   background: merchantId === m.id ? "#F97028" : "#F3ECD2",
                   color: merchantId === m.id ? "#FFFDF6" : "#121212",
                 }}>
-                {m.name}
-                {m.fit >= 6 ? <span className="text-xs ml-2" style={{ opacity: 0.85 }}>· 超合你俩</span> : m.fit >= 3 ? <span className="text-xs ml-2" style={{ opacity: 0.8 }}>· 挺合适</span> : null}
+                <span className="block font-semibold">{m.name}</span>
+                {m.address && <span className="block text-xs mt-1 leading-relaxed" style={{ opacity: 0.86 }}>{m.address}</span>}
+                {m.fit >= 6 ? <span className="block text-xs mt-1" style={{ opacity: 0.85 }}>超合你俩</span> : m.fit >= 3 ? <span className="block text-xs mt-1" style={{ opacity: 0.8 }}>挺合适</span> : null}
               </button>
             ))}
             {/* 自定义地点 */}

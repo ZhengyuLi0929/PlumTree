@@ -175,13 +175,14 @@ export async function listInvites(profile: ProfileRow) {
   const db = getDb();
   const rows = await db.select().from(dateInvites).where(eq(dateInvites.matchId, match.id)).orderBy(desc(dateInvites.id));
   const merchRows = await db.select().from(merchants);
-  const nameOf = new Map(merchRows.map((m) => [m.id, m.name]));
+  const merchantOf = new Map(merchRows.map((m) => [m.id, m]));
   return {
     matchId: match.id,
     invites: rows.map((r) => ({
       id: r.id,
       fromMe: r.fromProfileId === profile.id,
-      merchant: nameOf.get(r.merchantId) ?? `#${r.merchantId}`,
+      merchant: merchantOf.get(r.merchantId)?.name ?? `#${r.merchantId}`,
+      merchantAddress: merchantOf.get(r.merchantId)?.address ?? null,
       timeSlot: r.timeSlot,
       specificTime: r.specificTime ?? null,
       signal: r.signal ?? null,

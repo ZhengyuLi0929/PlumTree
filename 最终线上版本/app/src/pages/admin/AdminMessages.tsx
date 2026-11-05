@@ -1,4 +1,4 @@
-// 消息记录 tab（/admin/messages）：用户之间的小纸条、用户与丘比特的对话、系统通知
+// 消息记录 tab（/admin/messages）：网页与企业微信的小纸条、用户与丘比特的对话、系统通知
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { Card } from "./_shared";
@@ -60,9 +60,10 @@ export default function AdminMessages() {
         {rows.map((r) => {
           const style = CATEGORY_STYLE[r.category] ?? CATEGORY_STYLE.chat;
           return (
-            <div key={r.id} className="rounded-2xl p-4" style={{ background: "#FBF3E3" }}>
+            <div key={`${r.channel}-${r.id}`} className="rounded-2xl p-4" style={{ background: "#FBF3E3" }}>
               <p className="text-xs mb-1 flex items-center gap-2 flex-wrap" style={{ color: "#a3988a" }}>
                 <span className="text-xs px-2 py-0.5 rounded-full" style={{ background: style.bg, color: style.color }}>{style.label}</span>
+                <span>{r.channel === "wecom" ? "企业微信" : "网页"}</span>
                 <span className="font-semibold" style={{ color: "#F97028" }}>{r.fromName}</span>
                 <span>→</span>
                 <span className="font-semibold" style={{ color: "#3d3830" }}>{r.toName}</span>

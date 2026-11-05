@@ -2,7 +2,7 @@
 // v2 变化：① 规则匹配先给每人预筛 topK 候选（零成本砍掉大部分对）；
 // ② 打分按「对」调用（一次请求评一对的双方视角，JSON 小、几乎不失败、
 // token 消耗约为 v1 的 1/10）；③ 单对失败不拖垮全局，结果里列失败清单。
-import { eq, and } from "drizzle-orm";
+import { eq, and, isNull } from "drizzle-orm";
 import { profiles, matches, settings } from "../../db/schema";
 import { ensureTable, getDb } from "../queries/connection";
 import { chat } from "./llm";
@@ -11,6 +11,7 @@ import { isoWeekKey } from "./enroll";
 import { scorePair, type PoolUser } from "./matching";
 import { participatesThisWeek, chatFactsForMatching, previousPairKeys } from "./botStore";
 import { manualLocks } from "./reconcile";
+import { ensureMutualRetainedMatches, RETAINED_MATCH_REASON } from "./retention";
 
 // ===== 键值配置 =====
 export async function getSetting(key: string): Promise<string | null> {
@@ -139,6 +140,36 @@ export type PairOutcome = {
   remark?: string;
 };
 
+export type ActualMatchPair = {
+  matchId: number;
+  man: string;
+  woman: string;
+  state: string;
+  reason: string | null;
+};
+
+/** 匹配结果页以 matches 表为最终事实来源；AI 归档只保留运行时的评分与分析。 */
+export async function listActualMatchPairs(weekKey: string): Promise<ActualMatchPair[]> {
+  await ensureTable();
+  const db = getDb();
+  const rows = await db.select().from(matches).where(eq(matches.weekKey, weekKey)).orderBy(matches.id);
+  const people = await db.select({ id: profiles.id, name: profiles.name }).from(profiles);
+  const names = new Map(people.map((person) => [person.id, person.name]));
+  return rows.map((row) => ({
+    matchId: row.id,
+    man: names.get(row.manProfileId) ?? `#${row.manProfileId}`,
+    woman: names.get(row.womanProfileId) ?? `#${row.womanProfileId}`,
+    state: row.state,
+    reason: row.reason,
+  }));
+}
+
+export async function listActualMatchWeeks(): Promise<string[]> {
+  await ensureTable();
+  const rows = await getDb().selectDistinct({ weekKey: matches.weekKey }).from(matches);
+  return rows.map((row) => row.weekKey);
+}
+
 export type MatchResult = {
   weekKey: string;
   ranAt: string;
@@ -148,6 +179,10 @@ export type MatchResult = {
   skippedCount: { 配对过: number; 异地: number; 同班: number; 时间无交集: number; 地点无交集: number };
   scoringFailures: string[];
   globalPairs: { man: string; woman: string; manSat: number; womanSat: number; harmony: number; manReasons: string[]; womanReasons: string[]; outcome?: PairOutcome }[];
+  /** 以下字段读取时动态补充；旧归档没有这些字段也保持兼容。 */
+  retainedPairs?: { man: string; woman: string; matchId: number }[];
+  actualPairs?: ActualMatchPair[];
+  hasAiResult?: boolean;
   localMen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
   localWomen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
   unmatchedMen: string[];
@@ -528,7 +563,7 @@ function hungarianMaximize(weights: number[][]): [number, number][] {
   return pairs;
 }
 
-export function aggregateResults(pool: PoolData, eligible: PoolData["eligible"], pairScores: Map<string, PairScore>, failures: string[]): MatchResult {
+export function aggregateResults(pool: PoolData, eligible: PoolData["eligible"], pairScores: Map<string, PairScore>, failures: string[], weekKey = isoWeekKey()): MatchResult {
   const idMap = pool.idMap;
   const pairs = new Map<string, { manSat: number; womanSat: number; harmony: number; manReasons: string[]; womanReasons: string[] }>();
   for (const e of eligible) {
@@ -584,7 +619,7 @@ export function aggregateResults(pool: PoolData, eligible: PoolData["eligible"],
   });
 
   return {
-    weekKey: isoWeekKey(),
+    weekKey,
     ranAt: new Date().toISOString(),
     eligibleCount: pairs.size,
     globalSum: Math.round(globalSum * 100) / 100,
@@ -612,7 +647,7 @@ export async function clearStaleAiMatches(weekKey: string, manualKeys: Set<strin
   const stale = await db.select().from(matches).where(and(eq(matches.weekKey, weekKey), eq(matches.state, "pending_send")));
   let cleared = 0;
   for (const m of stale) {
-    if (manualKeys.has(`${m.manProfileId}:${m.womanProfileId}`)) continue;
+    if (m.reason === RETAINED_MATCH_REASON || manualKeys.has(`${m.manProfileId}:${m.womanProfileId}`)) continue;
     await db.delete(matches).where(eq(matches.id, m.id));
     cleared++;
   }
@@ -631,7 +666,16 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export async function runDeepseekMatch(): Promise<void> {
+/** AI 候选池硬过滤：手动配对 > 双方保留配对 > AI；已锁定的人不得进入 AI。 */
+export function filterAiMatchRows(rows: ProfileRow[], weekKey: string, manualIds: Set<number>, retainedIds: Set<number>) {
+  return rows.filter((row) =>
+    participatesThisWeek(row.datePrefs, weekKey)
+    && !manualIds.has(row.id)
+    && !retainedIds.has(row.id)
+  );
+}
+
+export async function runDeepseekMatch(now = new Date()): Promise<void> {
   if (job.state === "running") throw new Error("匹配任务正在运行中");
   job.state = "running";
   job.done = 0;
@@ -644,13 +688,15 @@ export async function runDeepseekMatch(): Promise<void> {
     const tunables = await getTunables();
     await ensureTable();
     const db = getDb();
-    const allRows = await db.select().from(profiles);
-    const weekKey = isoWeekKey();
+    const allRows = await db.select().from(profiles).where(isNull(profiles.mergedIntoProfileId));
+    const weekKey = isoWeekKey(now);
+    // 双方选择保留上周同桌的组合优先生成并锁定；手动配对仍具有最高优先级。
+    const retained = await ensureMutualRetainedMatches(weekKey, now);
     // 手动匹配（match_pairs）的用户具有最高优先级、视为已匹配完毕：AI 匹配不再介入这些人
     const manual = await manualLocks(weekKey);
     if (manual.ids.size > 0) job.errors.push(`本周手动匹配 ${manual.ids.size} 人视为已匹配完毕，AI 不再介入`);
     // 只匹配在 /me 打开了「参加本周约会」开关的用户（默认不参加）
-    const rows = allRows.filter((r) => participatesThisWeek(r.datePrefs, weekKey) && !manual.ids.has(r.id));
+    const rows = filterAiMatchRows(allRows, weekKey, manual.ids, retained.ids);
     job.errors.push(`参加本周匹配 ${new Set(rows.map((r) => r.id)).size} 人 / 报名共 ${new Set(allRows.map((r) => r.id)).size} 人（其余未开开关）`);
     const { responsesV3 } = await import("../../db/schema");
     const quizRows = await db.select().from(responsesV3);
@@ -682,11 +728,11 @@ export async function runDeepseekMatch(): Promise<void> {
         if (job.errors.length < 30) job.errors.push(msg);
       },
     );
-    const result = aggregateResults(pool, eligible, pairScores, job.errors.slice(hardDropped > 0 ? 1 : 0));
+    const result = aggregateResults(pool, eligible, pairScores, job.errors.slice(hardDropped > 0 ? 1 : 0), weekKey);
 
     // AI 配对写回 matches 表（pending_send），接上空投/短信流程。
     // 只清上一轮 AI 的待发送行，手动配对行保留（AI 不能覆盖手动匹配的结果）
-    await clearStaleAiMatches(weekKey, manual.keys);
+    await clearStaleAiMatches(weekKey, new Set([...manual.keys, ...retained.keys]));
     for (const p of result.globalPairs) {
       const man = Object.values(pool.idMap).find((x) => x.name === p.man);
       const woman = Object.values(pool.idMap).find((x) => x.name === p.woman);

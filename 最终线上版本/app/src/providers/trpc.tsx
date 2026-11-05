@@ -3,6 +3,7 @@ import { httpBatchLink } from "@trpc/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import superjson from "superjson";
 import type { AppRouter } from "../../api/router";
+import { simulationEnabled } from "@/lib/runtimeEnv";
 import type { ReactNode } from "react";
 
 export const trpc = createTRPCReact<AppRouter>();
@@ -19,14 +20,12 @@ const trpcClient = trpc.createClient({
       transformer: superjson,
       headers() {
         const token = sessionStorage.getItem("adminToken");
-        // 时间模拟严格跟随「灰度链接」本身：只有当前 URL 带 ?beta=1 才带 x-tz-sim 头。
-        // （不能看 sessionStorage——同一标签页里它不会随登出/换链接消失，会把模拟状态
-        //  泄漏到正式链接。）/me 内部各 tab 跳转都会保留 ?beta=1，灰度会话不受影响；
-        // 正式链接（无 beta 参数或 ?beta=0）一律不带这个头，服务端把 sim_date 当不存在。
-        const sim = new URLSearchParams(window.location.search).get("beta") === "1" || import.meta.env.DEV;
+        // Authorization 留给 staging 的浏览器 Basic Auth，后台令牌使用独立请求头。
+        // 时间模拟只在 staging / 本地开发发送；与 beta 的 UI 开关无关。
+        // 生产域名即使访问 ?beta=1 也不会发送 x-tz-sim，服务端仍会再次硬拒绝。
         return {
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
-          ...(sim ? { "x-tz-sim": "1" } : {}),
+          ...(token ? { "x-tz-admin-token": token } : {}),
+          ...(simulationEnabled ? { "x-tz-sim": "1" } : {}),
         };
       },
       fetch(input, init) {

@@ -2,14 +2,30 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { HttpBindings } from "@hono/node-server";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
-import { appRouter } from "./router";
 import { createContext } from "./context";
 import { env, wecomConfigured } from "./lib/env";
 import { wecomRouter } from "./wecomRouter";
+import { currentBuildId } from "./lib/buildInfo";
+
+const { appRouter } = __STAGING_BUILD__ ? await import("./router") : await import("./router.prod");
 
 const app = new Hono<{ Bindings: HttpBindings }>();
 
 app.use(bodyLimit({ maxSize: 50 * 1024 * 1024 }));
+if (__STAGING_BUILD__) {
+  const [{ stagingAuthRoutes }, { stagingAuthEnabled, stagingUserFromRequest }] = await Promise.all([
+    import("./routes/stagingAuth"),
+    import("./lib/stagingAuth"),
+  ]);
+  app.route("/api/staging-auth", stagingAuthRoutes);
+  // staging 使用站内会话保护全部业务 API；健康检查和登录接口本身保持公开。
+  app.use("/api/*", async (c, next) => {
+    if (!stagingAuthEnabled() || c.req.path === "/api/health") return next();
+    const username = await stagingUserFromRequest(c.req.raw);
+    if (!username) return c.json({ ok: false, error: "请先登录测试环境" }, 401);
+    await next();
+  });
+}
 app.use("/api/trpc/*", async (c) => {
   return fetchRequestHandler({
     endpoint: "/api/trpc",
@@ -19,19 +35,19 @@ app.use("/api/trpc/*", async (c) => {
   });
 });
 app.route("/api/wecom", wecomRouter);
+if (__STAGING_BUILD__) {
+  const [{ deployApprovalRoutes }, { promoteRoutes }] = await Promise.all([
+    import("./routes/deployApproval"),
+    import("./routes/promote"),
+  ]);
+  app.route("/api/deploy-approval", deployApprovalRoutes);
+  app.route("/api/promote", promoteRoutes);
+}
 // 健康检查：部署流水线用它确认新版本已起来。
 // BUILD_ID 由部署脚本在构建时写入 dist/BUILD_ID（本地开发没有该文件，返回 dev）。
 // 上线 prod 前的强制关卡就是比对「staging 正在运行的 buildId」与「本地刚构建的 buildId」。
 app.get("/api/health", async (c) => {
-  let buildId = "dev";
-  try {
-    const fs = await import("node:fs");
-    const path = await import("node:path");
-    buildId = fs.readFileSync(path.resolve(process.cwd(), "dist", "BUILD_ID"), "utf8").trim() || "dev";
-  } catch {
-    // 本地开发环境没有 BUILD_ID，正常
-  }
-  return c.json({ ok: true, buildId, env: process.env.TZ_ENV || "prod" });
+  return c.json({ ok: true, buildId: currentBuildId(), env: process.env.TZ_ENV || "prod" });
 });
 // 用户照片（模糊文件名；只读）
 app.get("/api/photos/:file", async (c) => {
@@ -78,7 +94,9 @@ if (env.isProduction) {
   }
 
   const port = parseInt(process.env.PORT || "3000");
-  serve({ fetch: app.fetch, port }, () => {
+  // 外部流量只能经 nginx 进入，避免绕过 staging Basic Auth 直连 Node 端口。
+  const hostname = process.env.BIND_HOST || "127.0.0.1";
+  serve({ fetch: app.fetch, port, hostname }, () => {
     console.log(`Server running on http://localhost:${port}/`);
   });
 }

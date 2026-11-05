@@ -22,9 +22,11 @@ import AdminVisit from './pages/admin/AdminVisit'
 import AdminMessages from './pages/admin/AdminMessages'
 import Privacy from './pages/Privacy'
 import { VisitTracker } from './components/VisitTracker'
+import StagingApproval from './pages/StagingApproval'
+import { StagingGate } from './components/StagingGate'
 
 export default function App() {
-  return (
+  const content = (
     <>
       <VisitTracker />
       <Routes>
@@ -57,7 +59,10 @@ export default function App() {
           <Route path="messages" element={<AdminMessages />} />
         </Route>
         <Route path="/privacy" element={<Privacy />} />
+        {/* 验收页只注册在 staging / 本地开发；生产构建访问该路径不会得到验收页面。 */}
+        {__STAGING_BUILD__ && <Route path="/deploy-check" element={<StagingApproval />} />}
       </Routes>
     </>
   )
+  return __STAGING_BUILD__ ? <StagingGate>{content}</StagingGate> : content
 }

@@ -10,6 +10,12 @@ import { chat } from "./llm";
 import { MATCHMAKER_SYSTEM } from "./matchmaker";
 import { setPoolState, chatFactsForMatching, participatesThisWeek } from "./botStore";
 import { phaseOf } from "./weekly";
+import { retentionStatus } from "./retention";
+import { meetingNoteWindowOpen, noteAccess, selectVisibleMatch, slotDow, slotHours } from "../domain/matching/rules";
+import type { NoteMatch } from "../domain/matching/rules";
+
+// 保留原模块导出，既有渠道代码可逐步迁移到 domain，而不改变调用行为。
+export { meetingNoteWindowOpen, noteAccess, slotDow, slotHours };
 
 export const NOTE_TEXT = {
   quotaUsed: "今天的小纸条额度用完啦，明天再来",
@@ -20,52 +26,6 @@ export const NOTE_TEXT = {
 } as const;
 
 type ProfileRow = typeof profiles.$inferSelect;
-
-/** 约会时间段 → [开始小时, 结束小时]（24 = 到半夜）。解析不出返回 null。 */
-export function slotHours(slot: string | null | undefined): [number, number] | null {
-  if (!slot) return null;
-  const range = slot.match(/(\d{1,2})\s*-\s*(\d{1,2})/);
-  if (range) return [Number(range[1]), Number(range[2])];
-  const open = slot.match(/(\d{1,2})\s*点?\s*以后/);
-  if (open) return [Number(open[1]), 24];
-  return null;
-}
-
-/** 时间段里指定的星期几：「周六…」→ 6，「周日…」→ 0；没写（旧标签）→ null（周末两天都算）。 */
-export function slotDow(slot: string | null | undefined): number | null {
-  if (!slot) return null;
-  if (slot.includes("周六")) return 6;
-  if (slot.includes("周日")) return 0;
-  return null;
-}
-
-/** 双方敲定见面后：约定时间前后 30 分钟（共 1 小时）小纸条不限量开放。
- *  有具体时间（如 18:30）就以它为中心：18:00–19:00；没有则退回旧逻辑（时段起止 ±30 分钟）。
- *  时段带「周六/周日」的只在对应当天开放；旧标签（没写哪天）周末两天都开放。 */
-export function meetingNoteWindowOpen(
-  match: { state: string; dateTimeSlot: string | null; dateTimeSpecific?: string | null },
-  now: Date,
-): boolean {
-  if (match.state !== "dating" || !match.dateTimeSlot) return false;
-  const cst = new Date(now.getTime() + 8 * 3600 * 1000);
-  const dow = cst.getUTCDay();
-  const want = slotDow(match.dateTimeSlot);
-  if (want !== null) {
-    if (dow !== want) return false;
-  } else if (dow !== 6 && dow !== 0) {
-    return false; // 约会只可能发生在周末
-  }
-  const t = cst.getUTCHours() + cst.getUTCMinutes() / 60;
-  // 优先用双方敲定的具体时间：前后各 30 分钟（如 18:30 → 18:00–19:00）
-  const specific = match.dateTimeSpecific?.match(/^(\d{1,2}):(\d{2})$/);
-  if (specific) {
-    const t0 = Number(specific[1]) + Number(specific[2]) / 60;
-    return t >= t0 - 0.5 && t <= t0 + 0.5;
-  }
-  const hours = slotHours(match.dateTimeSlot);
-  if (!hours) return false;
-  return t >= hours[0] - 0.5 && t <= Math.min(hours[1] + 0.5, 24);
-}
 
 export function maskedCard(p: ProfileRow) {
   return {
@@ -81,11 +41,10 @@ export function maskedCard(p: ProfileRow) {
 }
 
 /** 我本周的进行中的配对（已发送及以后的状态）。
- *  生产流程：周三晚上才空投——周一、周二（回访相位，含模拟周二）一律当作「本周还没配对」，
- *  这样即使配对被提前建好（管理员提前跑匹配 / 灰度测试残留），周一周二也看不到对方。
- *  管理员「确认发送」后状态离开 pending_send 才可见——模拟器里跳过这步。 */
+ *  普通配对周三晚上才空投：周一、周二（含模拟周二）仍当作「本周还没配对」。
+ *  唯一例外是双方明确选择保留上周同桌：双向确认后直接可见，不再等周三或管理员确认。
+ *  普通配对仍须由管理员「确认发送」、状态离开 pending_send 后才可见。 */
 export async function myActiveMatch(profile: { id: number; simDate: string | null }) {
-  if (phaseOf(effectiveNow(profile)) === "feedback") return undefined; // 周一/周二：本周配对还没空投
   await ensureTable();
   const db = getDb();
   const rows = await db
@@ -98,7 +57,7 @@ export async function myActiveMatch(profile: { id: number; simDate: string | nul
       ),
     )
     .orderBy(desc(matches.id));
-  const match = rows.find((r) => ["sent", "chatting", "confirmed", "dating", "declined"].includes(r.state));
+  const match = selectVisibleMatch(rows, effectiveNow(profile));
   // 周五没见结果就进入周末：还没表态的人自动视为不见面。
   // 异地配对不走见面确认，看的是交换微信表态（wechat_man/woman_reply），两者任一完整都算已表态。
   if (match && ["sent", "chatting"].includes(match.state)) {
@@ -162,6 +121,48 @@ export async function exchangeWechat(profile: ProfileRow, accept: boolean) {
   return { ok: true as const, exchanged, state: (patch.state as string | undefined) ?? match.state };
 }
 
+export function buildMatchTimeline(now: Date, match: NoteMatch | null, unmatchedNotice: boolean) {
+  const cst = new Date(now.getTime() + 8 * 3600 * 1000);
+  const dow = cst.getUTCDay();
+  const currentStage = dow === 1 || dow === 2 ? 0 : dow === 3 || dow === 4 ? 1 : dow === 5 ? 2 : 3;
+  const titles = ["回访与确认本周安排", "认识本周同桌", "确认见面与地点", "周末见面"];
+  const ranges = ["周一 · 周二", "周三 · 周四", "周五", "周六 · 周日"];
+  let currentText = "回访上周约会，并确认是否参加本周匹配；有上周同桌时，也可以选择保留。";
+  let action: "date" | "chat" | "review" | null = "review";
+  if (currentStage === 1) {
+    currentText = match ? "同桌已经送达，可以递小纸条、慢慢认识彼此。" : unmatchedNotice ? "本周没有合适的约会对象，欢迎下周继续参与。" : "配对结果还没送达，请稍后再来看看。";
+    action = match ? "chat" : null;
+  } else if (currentStage === 2) {
+    if (!match) {
+      currentText = unmatchedNotice ? "本周没有合适的约会对象，欢迎下周继续参与。" : "本周没有已送达的配对。";
+      action = null;
+    } else if (match.state === "dating" && match.dateMerchantId != null) {
+      currentText = "见面时间和地点都已确定，可以不限量递小纸条沟通细节。";
+      action = "chat";
+    } else if (match.state === "confirmed") {
+      currentText = "双方都愿意见面，现在去信箱确定时间和地点。";
+      action = "chat";
+    } else if (match.state === "declined") {
+      currentText = "本周不安排见面，按自己的节奏来就好。";
+      action = null;
+    } else {
+      currentText = "今天可以告诉丘比特：这周想不想和 TA 见面。";
+      action = "chat";
+    }
+  } else if (currentStage === 3) {
+    currentText = match?.state === "dating" ? "按约定见面吧；需要确认细节时，可以继续递小纸条。" : "本周已进入周末；约会回访将在周一、周二开放。";
+    action = match?.state === "dating" ? "chat" : null;
+  }
+  return {
+    serverDate: `${cst.getUTCFullYear()}-${String(cst.getUTCMonth() + 1).padStart(2, "0")}-${String(cst.getUTCDate()).padStart(2, "0")}`,
+    currentStage,
+    currentText,
+    action,
+    secondaryAction: currentStage === 0 ? "date" as const : null,
+    steps: titles.map((title, index) => ({ title, range: ranges[index], status: index < currentStage ? "done" as const : index === currentStage ? "current" as const : "upcoming" as const })),
+  };
+}
+
 export async function noteQuotaLeft(profile: { id: number; simDate: string | null }): Promise<number> {
   await ensureTable();
   const db = getDb();
@@ -176,10 +177,9 @@ export async function sendNote(profile: { id: number; simDate: string | null }, 
   const now = effectiveNow(profile);
   const match = await myActiveMatch(profile);
   if (!match) return { ok: false as const, error: NOTE_TEXT.noMatch };
-  // 见面窗口内（约定时间段前后半小时）不限量，方便两人敲定具体时间和地点
-  const meetingOpen = meetingNoteWindowOpen(match, now);
-  if (!noteDayOpen(now) && !meetingOpen) return { ok: false as const, error: NOTE_TEXT.closed };
-  if (!meetingOpen && (await noteQuotaLeft(profile)) <= 0) return { ok: false as const, error: NOTE_TEXT.quotaUsed };
+  const access = noteAccess(match, now);
+  if (!access.noteOpen) return { ok: false as const, error: NOTE_TEXT.closed };
+  if (!access.unlimitedNotes && (await noteQuotaLeft(profile)) <= 0) return { ok: false as const, error: NOTE_TEXT.quotaUsed };
   const screened = await screenText(text);
   if (!screened.ok) return { ok: false as const, error: screened.reason === "包含联系方式" ? NOTE_TEXT.contactBlocked : NOTE_TEXT.blocked };
   const partnerId = match.manProfileId === profile.id ? match.womanProfileId : match.manProfileId;
@@ -196,9 +196,9 @@ export async function noteHistory(profile: ProfileRow) {
   const match = await myActiveMatch(profile);
   const sim = profile.simDate ? { date: profile.simDate, label: simLabel(profile), dow: simDow(profile) } : null;
   const now = effectiveNow(profile);
-  // 小纸条开关：周三至周五每天一条；敲定见面后，见面时间段前后半小时不限量
-  const meetingOpen = match ? meetingNoteWindowOpen(match, now) : false;
-  const noteOpen = noteDayOpen(now) || meetingOpen;
+  const access = match ? noteAccess(match, now) : { noteOpen: noteDayOpen(now), meetingOpen: false, unlimitedNotes: false, unlimitedReason: null };
+  const { noteOpen, meetingOpen, unlimitedNotes, unlimitedReason } = access;
+  const retainLast = await retentionStatus(profile, now);
   if (!match) {
     // 轮空通知：参加了本周匹配、本周配对已经发放（至少一对达到 sent）、但自己没有进入任何可见配对
     // → 前端在「本周同桌的TA」页展示「本周没有合适的约会对象」的说明。
@@ -218,7 +218,11 @@ export async function noteHistory(profile: ProfileRow) {
       const mine = weekRows.some((r) => r.state !== "cancelled" && (r.manProfileId === profile.id || r.womanProfileId === profile.id));
       unmatchedNotice = distributed && !mine;
     }
-    return { match: null, partner: null, notes: [], blessingForMe: null, quotaLeft: await noteQuotaLeft(profile), sim, noteOpen, meetingOpen: false, unmatchedNotice };
+    return {
+      match: null, partner: null, notes: [], blessingForMe: null, quotaLeft: await noteQuotaLeft(profile), sim,
+      noteOpen, meetingOpen: false, unlimitedNotes, unlimitedReason, unmatchedNotice, retainLast,
+      timeline: buildMatchTimeline(now, null, unmatchedNotice),
+    };
   }
   await ensureTable();
   const db = getDb();
@@ -282,7 +286,11 @@ export async function noteHistory(profile: ProfileRow) {
     sim,
     noteOpen,
     meetingOpen,
+    unlimitedNotes,
+    unlimitedReason,
     unmatchedNotice: false,
+    retainLast,
+    timeline: buildMatchTimeline(now, match, false),
   };
 }
 

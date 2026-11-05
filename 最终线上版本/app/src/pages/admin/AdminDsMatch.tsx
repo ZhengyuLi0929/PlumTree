@@ -14,6 +14,8 @@ type DsResult = {
   skippedCount: { 配对过?: number; 异地: number; 同班: number; 时间无交集?: number; 地点无交集?: number };
   scoringFailures: string[];
   globalPairs: DsPair[];
+  retainedPairs?: { man: string; woman: string; matchId: number }[];
+  hasAiResult?: boolean;
   localMen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
   localWomen: { person: string; best: string | null; harmony: number; manSat: number; womanSat: number; manReasons: string[]; womanReasons: string[] }[];
   unmatchedMen: string[];
@@ -231,10 +233,14 @@ function DsMatchPanel() {
       {data ? (
         <>
           <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
-            <p className="text-sm" style={{ color: "#7a7060" }}>
-              运行时间：{new Date(data.ranAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} · 有效评分对 {data.eligibleCount} · 全局 {data.globalPairs.length} 对（和谐分和 {data.globalSum}）
-              <br />硬过滤：配对过 {data.skippedCount.配对过 ?? 0} / 异地 {data.skippedCount.异地} / 同班 {data.skippedCount.同班} / 时间无交集 {data.skippedCount.时间无交集 ?? 0} / 地点无交集 {data.skippedCount.地点无交集 ?? 0}
-            </p>
+            {data.hasAiResult === false ? (
+              <p className="text-sm" style={{ color: "#7a7060" }}>本周尚未运行 AI 匹配；保留配对和实际配对不依赖 AI，仍会正常显示。</p>
+            ) : (
+              <p className="text-sm" style={{ color: "#7a7060" }}>
+                运行时间：{new Date(data.ranAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} · 有效评分对 {data.eligibleCount} · 全局 {data.globalPairs.length} 对（和谐分和 {data.globalSum}）
+                <br />硬过滤：配对过 {data.skippedCount.配对过 ?? 0} / 异地 {data.skippedCount.异地} / 同班 {data.skippedCount.同班} / 时间无交集 {data.skippedCount.时间无交集 ?? 0} / 地点无交集 {data.skippedCount.地点无交集 ?? 0}
+              </p>
+            )}
           </div>
           {data.droppedDuplicates.length > 0 && (
             <Card title={`去重（丢掉较早的重复报名）· ${data.droppedDuplicates.length}`}>
@@ -243,7 +249,19 @@ function DsMatchPanel() {
               ))}
             </Card>
           )}
-          <Card title={`全局最优配对 · ${data.globalPairs.length} 对`}>
+          {(data.retainedPairs?.length ?? 0) > 0 && (
+            <Card title={`保留配对 · ${data.retainedPairs!.length} 对`}>
+              <p className="text-xs mb-3" style={{ color: "#a3988a" }}>双方已明确选择保留上周同桌，直接生效，不参与本轮 AI 配对。</p>
+              <div className="flex flex-col gap-2">
+                {data.retainedPairs!.map((p) => (
+                  <div key={p.matchId} className="rounded-2xl px-4 py-3 text-sm font-semibold" style={{ background: "#FBF3E3", color: "#121212" }}>
+                    {p.man} <span style={{ color: "#a3988a" }}>×</span> {p.woman}
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+          <Card title={`AI 配对 · ${data.globalPairs.length} 对`}>
             <p className="text-xs mb-3" style={{ color: "#a3988a" }}>
               要调整：按住一个人的名字拖到另一对的人身上即可交换（只对待发送的配对生效，「匹配结果」页签同步变化）。
             </p>

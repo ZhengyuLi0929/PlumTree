@@ -196,12 +196,12 @@ export async function nameMasks() {
   return getDb().select({ id: profiles.id, name: profiles.name }).from(profiles);
 }
 
-/** 本周是否参加匹配：date_prefs 里 participate=true 且是本周存的才算（下周自动失效） */
-export function participatesThisWeek(datePrefs: string | null, weekKey = isoWeekKey()): boolean {
+/** 本周是否参加匹配：参加过的用户后续周默认继续；本周主动关闭后保持不参加，直到重新打开。 */
+export function participatesThisWeek(datePrefs: string | null, _weekKey = isoWeekKey()): boolean {
   if (!datePrefs) return false;
   try {
-    const parsed = JSON.parse(datePrefs) as { participate?: boolean; weekKey?: string };
-    return parsed.participate === true && parsed.weekKey === weekKey;
+    const parsed = JSON.parse(datePrefs) as { participate?: boolean };
+    return parsed.participate === true;
   } catch {
     return false;
   }

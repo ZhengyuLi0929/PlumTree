@@ -17,6 +17,7 @@ import {
 } from "./botStore";
 import { isoWeekKey } from "./enroll";
 import { manualLocks } from "./reconcile";
+import { ensureMutualRetainedMatches } from "./retention";
 import { getDb, ensureTable } from "../queries/connection";
 import { matches } from "../../db/schema";
 import { sendWecomText } from "./wecom";
@@ -30,6 +31,7 @@ function cstParts(now: Date) {
 
 /** 生成本周配对（待确认队列，发送由管理后台人工确认） */
 export async function runWeeklyMatching(weekKey: string) {
+  await ensureMutualRetainedMatches(weekKey);
   const poolWithProfiles = await poolUsersIn("in");
 
   // 补充人格类型：responses_v3 每个 sessionId 最新一条的 typeCode

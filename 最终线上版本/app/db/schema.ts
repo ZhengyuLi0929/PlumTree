@@ -44,6 +44,8 @@ export const responsesV3 = mysqlTable("responses_v3", {
   rankings: text("rankings").notNull(),
   /** JSON: { [questionId]: 作答毫秒数 } */
   timings: text("timings").notNull(),
+  /** 已登录/已认领账号的稳定关联；匿名测试仅使用 sessionId */
+  profileId: bigint("profile_id", { mode: "number", unsigned: true }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -87,6 +89,8 @@ export const profiles = mysqlTable("profiles", {
   simDate: varchar("sim_date", { length: 10 }),
   /** 「我的信箱」通知读到哪了（晚于这个时间的 notify 消息算未读） */
   notifyReadAt: timestamp("notify_read_at"),
+  /** 无损合并的源档案仍保留，但不再作为独立账号参与注册、匹配或统计 */
+  mergedIntoProfileId: bigint("merged_into_profile_id", { mode: "number", unsigned: true }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 

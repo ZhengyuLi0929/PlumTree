@@ -9,8 +9,8 @@ for (const key of ["TENCENT_SECRET_ID","TENCENT_SECRET_KEY","TENCENT_SMS_SDK_APP
 }
 
 const P = "ZZ测试"; // 所有测试数据统一前缀
-const PH = { A: "13897000001", B: "13897000002", C: "13897000003", NOCRED: "13897000004", MOVE1: "13897000005", MOVE2: "13897000006", X: "13897000999" };
-const SIDS = ["zzt-alpha-sess", "zzt-b", "zzt-c", "zzt-nocred", "zzt-move", "zzt-dup-1", "zzt-dup-2", "zzt-quiz", "zzt-enroll-ok", "zzt-enroll-bad", "zzt-x"];
+const PH = { A: "13897000001", B: "13897000002", C: "13897000003", NOCRED: "13897000004", MOVE1: "13897000005", MOVE2: "13897000006", CLAIM: "13897000007", X: "13897000999" };
+const SIDS = ["zzt-alpha-sess", "zzt-b", "zzt-c", "zzt-nocred", "zzt-move", "zzt-dup-1", "zzt-dup-2", "zzt-quiz", "zzt-enroll-ok", "zzt-enroll-bad", "zzt-x", "zzt-claim", "zzt-claim-retest"];
 const PW_A = "testaa11";
 
 let passed = 0;
@@ -32,13 +32,14 @@ async function main() {
   if (!hasDatabase()) { console.error("需要 DATABASE_URL"); process.exit(1); }
 
   type Res = { ok: boolean; code: string; message: string; data: any; headers?: Headers };
-  const QUERIES = new Set(["memberMe", "roster", "adminMe", "visitStats", "stats", "statsV2", "statsV3", "poolList", "airdropQueue", "merchantsList", "redemptionsList", "export", "exportOps", "ping", "memberMatchInfo", "memberBotHistory", "dsGetPrompt", "dsGetTunables", "dsMatchStatus", "dsMatchResult", "airdropPreview", "userDetail", "memberDateOptions", "memberInvites", "adminMessages", "adminMessageUsers"]);
-  async function call(proc: string, input?: unknown, cookie?: string, auth?: string): Promise<Res> {
+  let stagingTestCookie = "";
+  const QUERIES = new Set(["memberMe", "roster", "adminMe", "visitStats", "stats", "statsV2", "statsV3", "poolList", "airdropQueue", "merchantsList", "redemptionsList", "export", "exportOps", "ping", "memberMatchInfo", "memberBotHistory", "dsGetPrompt", "dsGetTunables", "dsMatchStatus", "dsMatchResult", "dsMatchWeeks", "airdropPreview", "userDetail", "memberDateOptions", "memberInvites", "adminMessages", "adminMessageUsers"]);
+  async function call(proc: string, input?: unknown, cookie?: string, auth?: string, extraHeaders: Record<string, string> = {}): Promise<Res> {
     const isQuery = QUERIES.has(proc);
     const url = `http://test.local/api/trpc/responses.${proc}${isQuery && input !== undefined ? `?input=${encodeURIComponent(JSON.stringify({ json: input }))}` : ""}`;
     const res = await app.fetch(new Request(url, {
       method: isQuery ? "GET" : "POST",
-      headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}), ...(auth ? { authorization: auth } : {}) },
+      headers: { "content-type": "application/json", ...((cookie || stagingTestCookie) ? { cookie: [cookie, stagingTestCookie].filter(Boolean).join("; ") } : {}), ...(auth ? { authorization: auth } : {}), ...extraHeaders },
       body: isQuery ? undefined : JSON.stringify({ json: input ?? {} }),
     }));
     const body = (await res.json()) as any;
@@ -114,6 +115,20 @@ async function main() {
     assert("A18 出生年范围颠倒 → BAD_REQUEST", !(await call("memberUpdate", { prefBirthFrom: 2000, prefBirthTo: 1994 }, cookieA)).ok);
     assert("A19 改城市生效", (await call("memberUpdate", { city: "上海" }, cookieA)).ok);
 
+    await db.insert(schema.profiles).values({ sessionId: "zzt-claim", name: `${P}认领`, wechat: "zzt_claim_wx", phone: "", gender: "女", birthYear: 1998, city: "香港", gradClass: "2016届2班", intro: "待认领档案的完整自我介绍，注册时必须原样保留而不是重新创建空白账号。", consentAt: new Date() });
+    await db.insert(schema.responsesV3).values({ sessionId: "zzt-claim", typeCode: "FSRH", gender: "女", answers: JSON.stringify({ "2": 5 }), rankings: JSON.stringify({}), timings: JSON.stringify({ "2": 3000 }) });
+    const claimRegister = await call("memberRegisterPassword", { name: `${P}认领`, phone: PH.CLAIM, password: PW_A, passwordAgain: PW_A });
+    const claimProfiles = await db.select().from(schema.profiles).where(eq(schema.profiles.name, `${P}认领`));
+    assert("A20 注册认领唯一待绑定档案而非新建账号", claimRegister.ok && claimRegister.data.claimed === true && claimProfiles.length === 1 && claimProfiles[0].phone === PH.CLAIM && claimProfiles[0].city === "香港");
+    const claimQuizRows = await db.select().from(schema.responsesV3).where(eq(schema.responsesV3.sessionId, "zzt-claim"));
+    assert("A21 认领后历史测试绑定账号", claimQuizRows[0]?.profileId === claimProfiles[0]?.id);
+    const claimCookie = claimRegister.headers?.get("set-cookie")?.split(";")[0] ?? "";
+    const claimRetest = await call("submitV3", { sessionId: "zzt-claim-retest", typeCode: "RFTS", gender: "女", answers: { "2": 6 }, rankings: { rank1: ["words", "time", "gifts", "acts", "touch"] }, timings: { "2": 2000 } }, claimCookie);
+    const retestRows = await db.select().from(schema.responsesV3).where(eq(schema.responsesV3.sessionId, "zzt-claim-retest"));
+    assert("A22 已登录重新测试直接绑定当前账号", claimRetest.ok && retestRows[0]?.profileId === claimProfiles[0]?.id);
+    const claimMe = await call("memberMe", undefined, claimCookie, "POST");
+    assert("A23 会员页读取账号下最新一次测试", claimMe.ok && claimMe.data.quiz?.typeCode === "RFTS");
+
     // ============ B. 报名（邀请码流程） ============
     console.log("B. 报名流程");
     const badInvite = await call("startEnroll", { sessionId: "zzt-enroll-bad", wechat: "zzt_wx", inviteCode: "WRONG" });
@@ -188,6 +203,8 @@ async function main() {
     const adminTokRes = await call("adminLogin", { password: process.env.ADMIN_PASSWORD || "" });
     assert("F3 对密码 → token", adminTokRes.ok && !!adminTokRes.data.token);
     const adminAuth = `Bearer ${adminTokRes.data?.token ?? ""}`;
+    const adminWithBasic = await call("adminMe", undefined, undefined, "Basic c3RhZ2luZzpyZXZpZXdlcg==", { "x-tz-admin-token": adminTokRes.data.token });
+    assert("F3b admin 独立令牌头可与 staging Basic Auth 同时工作", adminWithBasic.ok && adminWithBasic.data.ok === true);
     const roster = await app.fetch(new Request("http://test.local/api/trpc/responses.roster", { headers: { authorization: adminAuth } }));
     const rosterJson = (await roster.json()) as any;
     assert("F4 roster 返回 users 数组", Array.isArray(rosterJson.result?.data?.json?.users));
@@ -202,6 +219,13 @@ async function main() {
     const merch = await call("merchantSave", { name: `${P}咖啡馆`, address: "五棵松", rebateCents: 1000, status: "active" }, undefined, adminAuth);
     assert("F7 商户创建 → ok", merch.ok, merch.message);
     assert("F8 无 token exportOps → UNAUTHORIZED", (await call("exportOps", undefined, undefined, "POST")).code === "UNAUTHORIZED");
+    assert("F9 无 token 重置成员密码 → UNAUTHORIZED", (await call("adminResetMemberPassword", { profileId: pA.id }, undefined, "POST")).code === "UNAUTHORIZED");
+    const resetPw = await call("adminResetMemberPassword", { profileId: pA.id }, undefined, adminAuth);
+    const generatedPassword = resetPw.data?.password ?? "";
+    assert("F10 admin 重置成员密码 → 返回 8 位新密码", resetPw.ok && generatedPassword.length === 8 && /[a-z]/.test(generatedPassword) && /\d/.test(generatedPassword));
+    assert("F11 重置后的新密码可验证", await credLib.verifyPassword(PH.A, generatedPassword) === true);
+    // 后续 N 组仍要验证“重复注册不覆盖原密码”，这里把测试账号甲恢复到 F 组前的新密码。
+    await credLib.setPassword(PH.A, "newpass99");
 
     // ============ G. 统计与访问 ============
     console.log("G. 统计与访问");
@@ -381,7 +405,7 @@ async function main() {
     // 邀请流程（新造一对 confirmed）
     const [pI1] = await db.select().from(schema.profiles).where(eq(schema.profiles.sessionId, "zzt-alpha-sess"));
     const [pI2] = await db.select().from(schema.profiles).where(eq(schema.profiles.sessionId, "zzt-dup-2"));
-    const mi = await db.insert(schema.matches).values({ weekKey: week, manProfileId: pI1.id, womanProfileId: pI2.id, state: "confirmed", reason: "邀请测试" });
+    const mi = await db.insert(schema.matches).values({ weekKey: week, manProfileId: pI1.id, womanProfileId: pI2.id, state: "confirmed", reason: "邀请测试", manReply: "yes", womanReply: "yes" });
     const miid = Number(mi[0].insertId);
     const optsR = await call("memberDateOptions", undefined, cookieA);
     assert("J3 约会选项返回商家与时间槽", optsR.ok && optsR.data.ok === true && optsR.data.merchants.length > 0 && optsR.data.time.slots.length > 0);
@@ -402,6 +426,7 @@ async function main() {
     const invList = await call("memberInvites", undefined, cookieDup);
     const incoming = invList.data.invites.find((i: any) => !i.fromMe && i.status === "pending");
     assert("J5 对方看到 pending 邀请", !!incoming);
+    assert("J5b 邀请携带完整商户名称与地址", incoming?.merchant === merchTop.name && incoming?.merchantAddress === merchTop.address && !String(incoming?.merchant ?? "").includes("…"), JSON.stringify({ incoming, merchTop }));
     const selfAns = await call("memberAnswerInvite", { inviteId: incoming.id, accept: true }, cookieA);
     assert("J6 自己接自己的邀请 → 拒", selfAns.ok && selfAns.data.ok === false);
     const ans = await call("memberAnswerInvite", { inviteId: incoming.id, accept: true }, cookieDup);
@@ -411,6 +436,12 @@ async function main() {
       after.data.locked?.merchantId === merchTop.id && after.data.locked?.timeSlot === slot
       && after.data.locked?.specificTime === specificTime && after.data.locked?.signal === "穿白色卫衣");
     assert("J8b 邀请列表也带具体时间与暗号", incoming.specificTime === specificTime && incoming.signal === "穿白色卫衣");
+    const infoLocation = await call("memberMatchInfo", undefined, cookieA);
+    assert("J8c 双方同意且地点定案 → 小纸条不限量", infoLocation.ok && infoLocation.data.unlimitedNotes === true && infoLocation.data.unlimitedReason === "location");
+    const locationNote1 = await call("memberSendNote", { text: "地点确定后的第一条补充消息" }, cookieA);
+    const locationNote2 = await call("memberSendNote", { text: "地点确定后的第二条补充消息" }, cookieA);
+    assert("J8d 地点定案后当天可连续递两张小纸条", locationNote1.ok && locationNote1.data.ok === true && locationNote2.ok && locationNote2.data.ok === true,
+      `${JSON.stringify(locationNote1.data)} / ${JSON.stringify(locationNote2.data)}`);
     const again = await call("memberSendInvite", { merchantId: merchTop.id, timeSlot: slot, specificTime }, cookieA);
     assert("J9 定案后不能再发邀请", again.ok && again.data.ok === false);
     // ============ K. 匹配生成规则：手动优先 & 历史不重复 & 确认发送可见 ============
@@ -609,6 +640,195 @@ async function main() {
     assert("L15 按用户筛选：只含与该用户相关的消息", msgsByUser.ok && msgsByUser.data.length > 0 && msgsByUser.data.every((m: { fromName: string; toName: string }) => m.fromName === `${P}埃男一` || m.toName === `${P}埃男一`));
     const msgsNoAuth = await call("adminMessages", { kind: "all" });
     assert("L16 未登录管理员 → UNAUTHORIZED", !msgsNoAuth.ok && msgsNoAuth.code === "UNAUTHORIZED");
+
+    // ============ M. staging 人工验收门禁 ============
+    console.log("M. staging 人工验收门禁");
+    const oldTzEnv = process.env.TZ_ENV;
+    const oldApprovalFile = process.env.STAGING_APPROVAL_FILE;
+    const oldStagingUser = process.env.STAGING_USERNAME;
+    const oldStagingPassword = process.env.STAGING_PASSWORD;
+    const approvalTestFile = `/tmp/tz-deploy-approval-${process.pid}.json`;
+    process.env.TZ_ENV = "staging";
+    process.env.STAGING_APPROVAL_FILE = approvalTestFile;
+    process.env.STAGING_USERNAME = "reviewer";
+    process.env.STAGING_PASSWORD = "staging-test-password";
+    const healthWithoutLogin = await app.fetch(new Request("http://test.local/api/health"));
+    assert("M0a staging 健康检查无需登录", healthWithoutLogin.status === 200);
+    const apiWithoutLogin = await app.fetch(new Request("http://test.local/api/deploy-approval"));
+    assert("M0b staging 业务 API 未登录返回 401 且无 Basic 弹窗头", apiWithoutLogin.status === 401 && !apiWithoutLogin.headers.has("www-authenticate"));
+    const wrongLogin = await app.fetch(new Request("http://test.local/api/staging-auth/login", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "reviewer", password: "wrong" }),
+    }));
+    assert("M0c staging 错误密码不能登录", wrongLogin.status === 401);
+    const stagingLogin = await app.fetch(new Request("http://test.local/api/staging-auth/login", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "reviewer", password: "staging-test-password" }),
+    }));
+    const stagingCookie = stagingLogin.headers.get("set-cookie")?.split(";")[0] ?? "";
+    stagingTestCookie = stagingCookie;
+    assert("M0d staging 正确密码签发 HttpOnly 会话", stagingLogin.status === 200 && stagingCookie.startsWith("tz_staging_session=") && stagingLogin.headers.get("set-cookie")?.toLowerCase().includes("httponly"));
+    const approvalGet = async () => app.fetch(new Request("http://test.local/api/deploy-approval", { headers: { cookie: stagingCookie } }));
+    const approvalPost = (body: unknown, withSession = true) => app.fetch(new Request("http://test.local/api/deploy-approval", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(withSession ? { cookie: stagingCookie } : {}) },
+      body: JSON.stringify(body),
+    }));
+    const initialApproval = await (await approvalGet()).json() as any;
+    assert("M1 staging 返回当前构建且初始未验收", initialApproval.ok && initialApproval.buildHash && initialApproval.currentApproved === false);
+    assert("M2 没有站内会话不能验收", (await approvalPost({ buildHash: initialApproval.buildHash, approvedBy: "测试员", confirmed: true }, false)).status === 401);
+    assert("M3 旧构建哈希不能验收当前版本", (await approvalPost({ buildHash: "stale-build", approvedBy: "测试员", confirmed: true })).status === 409);
+    const approvedRes = await approvalPost({ buildHash: initialApproval.buildHash, approvedBy: "测试员", confirmed: true, note: "自动回归" });
+    const approvedBody = await approvedRes.json() as any;
+    assert("M4 当前版本可写入带身份和时间的验收记录", approvedRes.status === 200 && approvedBody.approval?.buildHash === initialApproval.buildHash && approvedBody.approval?.authUser === "reviewer" && !Number.isNaN(Date.parse(approvedBody.approval?.approvedAt)));
+    const afterApproval = await (await approvalGet()).json() as any;
+    assert("M5 验收后当前版本状态为已通过", afterApproval.currentApproved === true && afterApproval.approval?.approvedBy === "测试员" && afterApproval.history?.[0]?.note === "自动回归" && afterApproval.history?.[0]?.buildHash === initialApproval.buildHash && !Number.isNaN(Date.parse(afterApproval.history?.[0]?.approvedAt)));
+    process.env.TZ_ENV = "prod";
+    assert("M6 生产环境不开放验收接口", (await approvalGet()).status === 404);
+    if (oldTzEnv === undefined) delete process.env.TZ_ENV; else process.env.TZ_ENV = oldTzEnv;
+    if (oldApprovalFile === undefined) delete process.env.STAGING_APPROVAL_FILE; else process.env.STAGING_APPROVAL_FILE = oldApprovalFile;
+    if (oldStagingUser === undefined) delete process.env.STAGING_USERNAME; else process.env.STAGING_USERNAME = oldStagingUser;
+    if (oldStagingPassword === undefined) delete process.env.STAGING_PASSWORD; else process.env.STAGING_PASSWORD = oldStagingPassword;
+    fs.rmSync(approvalTestFile, { force: true });
+    fs.rmSync(`${approvalTestFile}.history.json`, { force: true });
+
+    // ============ N. 自助注册 / 持续参与 / 保留同桌 / 时间线 ============
+    console.log("N. 自助注册 · 持续参与 · 保留同桌 · 时间线");
+    const regPhone1 = "13897000041";
+    const regPhone2 = "13897000042";
+    const regPassword1 = "register41a";
+    const regPassword2 = "register42b";
+    const weakRegister = await call("memberRegisterPassword", { name: `${P}新用户一`, phone: regPhone1, password: "12345678", passwordAgain: "12345678" });
+    assert("N1 自助注册拒绝纯数字弱密码", !weakRegister.ok && weakRegister.code === "BAD_REQUEST");
+    const mismatchRegister = await call("memberRegisterPassword", { name: `${P}新用户一`, phone: regPhone1, password: regPassword1, passwordAgain: `${regPassword1}x` });
+    assert("N2 自助注册拒绝两次密码不一致", !mismatchRegister.ok && mismatchRegister.code === "BAD_REQUEST");
+    const register1 = await call("memberRegisterPassword", { name: `${P}新用户一`, phone: regPhone1, password: regPassword1, passwordAgain: regPassword1 });
+    const register2 = await call("memberRegisterPassword", { name: `${P}新用户二`, phone: regPhone2, password: regPassword2, passwordAgain: regPassword2 });
+    const cookieN1 = register1.headers?.get("set-cookie")?.split(";")[0] ?? "";
+    const cookieN2 = register2.headers?.get("set-cookie")?.split(";")[0] ?? "";
+    assert("N3 两名新用户可用姓名、手机号和双次密码注册", register1.ok && register1.data.created === true && register2.ok && register2.data.created === true);
+    const meN1 = await call("memberMe", undefined, cookieN1, "POST");
+    assert("N4 注册成功即签发登录态并自动登录", cookieN1.startsWith("member_session=") && meN1.ok && meN1.data.profile.name === `${P}新用户一` && meN1.data.profile.phone === regPhone1);
+    const duplicateRegister = await call("memberRegisterPassword", { name: `${P}甲`, phone: PH.A, password: "brandnew88", passwordAgain: "brandnew88" });
+    assert("N5 重复手机号注册返回 CONFLICT，不覆盖已有账号", !duplicateRegister.ok && duplicateRegister.code === "CONFLICT");
+    assert("N6 重复注册后原密码保持不变", await credLib.verifyPassword(PH.A, "newpass99") === true);
+    assert("N7 重复注册提交的新密码不能登录旧账号", (await call("memberLoginPassword", { name: `${P}甲`, phone: PH.A, password: "brandnew88" })).code === "UNAUTHORIZED");
+
+    const oldParticipationWeek = enrollLib.isoWeekKey(new Date(Date.now() - 21 * 86400000));
+    assert("N8 上周及更早主动参加者后续周默认继续参与", botStoreLib.participatesThisWeek(JSON.stringify({ participate: true, weekKey: oldParticipationWeek }), week) === true);
+    assert("N9 主动退出后后续周保持退出", botStoreLib.participatesThisWeek(JSON.stringify({ participate: false, weekKey: oldParticipationWeek }), week) === false);
+
+    const timelineBase = { state: "sent", reason: "测试", manReply: null, womanReply: null, dateMerchantId: null, dateTimeSlot: null };
+    const mondayTimeline = webMemberLib.buildMatchTimeline(new Date("2026-10-26T00:00:00Z"), null, false);
+    const fridayTimeline = webMemberLib.buildMatchTimeline(new Date("2026-10-30T00:00:00Z"), { ...timelineBase, state: "dating", manReply: "yes", womanReply: "yes", dateMerchantId: 1 }, false);
+    const saturdayTimeline = webMemberLib.buildMatchTimeline(new Date("2026-10-31T00:00:00Z"), { ...timelineBase, state: "dating", dateMerchantId: 1 }, false);
+    assert("N10 周一周二时间线提供回访入口并确认本周安排", mondayTimeline.currentStage === 0 && mondayTimeline.action === "review" && mondayTimeline.secondaryAction === "date" && mondayTimeline.steps[0].title.includes("回访") && mondayTimeline.steps[0].status === "current" && mondayTimeline.steps[1].status === "upcoming");
+    assert("N11 周五地点定案后时间线引导不限量小纸条", fridayTimeline.currentStage === 2 && fridayTimeline.action === "chat" && fridayTimeline.currentText.includes("不限量") && fridayTimeline.steps[0].status === "done");
+    assert("N12 周末只显示见面，不提供回访链接", saturdayTimeline.currentStage === 3 && saturdayTimeline.action === "chat" && !saturdayTimeline.steps[3].title.includes("回访") && saturdayTimeline.steps.slice(0, 3).every((s) => s.status === "done"));
+    const sundayWithoutDate = webMemberLib.buildMatchTimeline(new Date("2026-11-01T00:00:00Z"), null, false);
+    assert("N12b 周末无约会时也不显示回访链接", sundayWithoutDate.action === null && sundayWithoutDate.currentText.includes("周一、周二"));
+
+    const nProfiles = await db.select().from(schema.profiles).where(inArray(schema.profiles.phone, [regPhone1, regPhone2]));
+    const n1Profile = nProfiles.find((p) => p.phone === regPhone1)!;
+    const n2Profile = nProfiles.find((p) => p.phone === regPhone2)!;
+    await db.insert(schema.matches).values({ weekKey: prevWeek, manProfileId: n1Profile.id, womanProfileId: n2Profile.id, state: "sent", reason: `${P}保留同桌来源` });
+    process.env.BOT_FORCE_PHASE = "feedback";
+    const keepOne = await call("memberSetKeepLastMatch", { keep: true }, cookieN1);
+    const retainedLib = await import("../api/lib/retention");
+    const oneSideRetained = await retainedLib.ensureMutualRetainedMatches(week);
+    const oneSideRows = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), eq(schema.matches.manProfileId, n1Profile.id), eq(schema.matches.womanProfileId, n2Profile.id)));
+    assert("N13 周一周二可选择保留上周同桌", keepOne.ok && keepOne.data.ok === true);
+    const changeRetainedChoice = await call("memberSetKeepLastMatch", { keep: false }, cookieN1);
+    assert("N13b 保留同桌选择提交后不能更改", changeRetainedChoice.ok && changeRetainedChoice.data.ok === false && changeRetainedChoice.data.error.includes("不能更改"));
+    assert("N14 只有单方选择时不生成本周配对", oneSideRetained.ids.size === 0 && oneSideRows.length === 0);
+    const keepTwo = await call("memberSetKeepLastMatch", { keep: true }, cookieN2);
+    const bothStatus = await call("memberMatchInfo", undefined, cookieN1);
+    assert("N15 双方选择状态对双方可见", keepTwo.ok && keepTwo.data.ok === true && bothStatus.ok && bothStatus.data.retainLast.hasChosen === true && bothStatus.data.retainLast.myChoice === true && bothStatus.data.retainLast.partnerChoice === true && bothStatus.data.retainLast.mutual === true);
+    await retainedLib.ensureMutualRetainedMatches(week);
+    await retainedLib.ensureMutualRetainedMatches(week);
+    const retainedRows = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), eq(schema.matches.manProfileId, n1Profile.id), eq(schema.matches.womanProfileId, n2Profile.id)));
+    assert("N16 双方选择后只生成一条保留同桌配对，重复执行幂等", retainedRows.length === 1 && retainedRows[0].reason === retainedLib.RETAINED_MATCH_REASON);
+    assert("N17 双方选择保留后直接 sent 可见，无需管理员确认", retainedRows[0]?.state === "sent");
+    const retainedInfo = await call("memberMatchInfo", undefined, cookieN1);
+    assert("N18 保留同桌立即可见且纸条不限量", retainedInfo.ok && retainedInfo.data.match?.id === retainedRows[0].id && retainedInfo.data.unlimitedNotes === true && retainedInfo.data.unlimitedReason === "retained");
+    const retainedNote1 = await call("memberSendNote", { text: "继续和上周同桌聊天的第一条" }, cookieN1);
+    const retainedNote2 = await call("memberSendNote", { text: "继续和上周同桌聊天的第二条" }, cookieN1);
+    assert("N19 保留同桌当天可连续递两张小纸条", retainedNote1.ok && retainedNote1.data.ok === true && retainedNote2.ok && retainedNote2.data.ok === true);
+    const conflictingPhoneUpdate = await call("memberUpdate", { phone: PH.A }, cookieN1);
+    const [phoneAfterConflict] = await db.select().from(schema.profiles).where(eq(schema.profiles.id, n1Profile.id));
+    assert("N20 换绑已注册手机号整体拒绝，资料和双方密码均不变", !conflictingPhoneUpdate.ok && conflictingPhoneUpdate.code === "CONFLICT" && phoneAfterConflict.phone === regPhone1 && await credLib.verifyPassword(regPhone1, regPassword1) === true && await credLib.verifyPassword(PH.A, "newpass99") === true);
+
+    // 保留配对与手动配对的边界：不同组合手动优先；取消后立即促成；同组合手动待发送直接发布。
+    const keepPrefs = (partnerId: number) => JSON.stringify({ participate: true, weekKey: week, keepLastMatch: { weekKey: week, partnerId, keep: true } });
+    await db.update(schema.profiles).set({ datePrefs: keepPrefs(kid["zzt-k-w2"]) }).where(eq(schema.profiles.id, kid["zzt-k-m2"]));
+    await db.update(schema.profiles).set({ datePrefs: keepPrefs(kid["zzt-k-m2"]) }).where(eq(schema.profiles.id, kid["zzt-k-w2"]));
+    await db.insert(schema.matches).values({ weekKey: prevWeek, manProfileId: kid["zzt-k-m2"], womanProfileId: kid["zzt-k-w2"], state: "done", reason: `${P}保留来源二` });
+    const differentManual = await db.insert(schema.matchPairs).values({ weekKey: week, leftSession: "zzt-k-m2", rightSession: "zzt-k-w1", note: `${P}不同组合手动优先` });
+    await reconcileLib.reconcileManualPairs(week);
+    await retainedLib.ensureMutualRetainedMatches(week);
+    const blockedRetained = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), eq(schema.matches.manProfileId, kid["zzt-k-m2"]), eq(schema.matches.womanProfileId, kid["zzt-k-w2"])));
+    assert("N21 双方保留但存在不同组合手动配对时仍由手动优先", blockedRetained.length === 0);
+    const removedDifferent = await call("removePair", { id: Number(differentManual[0].insertId) }, undefined, adminAuth);
+    const regenerated = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), eq(schema.matches.manProfileId, kid["zzt-k-m2"]), eq(schema.matches.womanProfileId, kid["zzt-k-w2"])));
+    assert("N22 取消不同组合手动配对后立即生成可见保留配对", removedDifferent.ok && regenerated.length === 1 && regenerated[0].state === "sent" && regenerated[0].reason === retainedLib.RETAINED_MATCH_REASON);
+
+    await db.update(schema.profiles).set({ datePrefs: keepPrefs(kid["zzt-k-w1"]) }).where(eq(schema.profiles.id, kid["zzt-k-m1"]));
+    await db.update(schema.profiles).set({ datePrefs: keepPrefs(kid["zzt-k-m1"]) }).where(eq(schema.profiles.id, kid["zzt-k-w1"]));
+    await db.insert(schema.matchPairs).values({ weekKey: week, leftSession: "zzt-k-m1", rightSession: "zzt-k-w1", note: `${P}同组合手动` });
+    await reconcileLib.reconcileManualPairs(week);
+    await retainedLib.ensureMutualRetainedMatches(week);
+    const sameManualPublished = await db.select().from(schema.matches).where(andK(eq(schema.matches.weekKey, week), eq(schema.matches.manProfileId, kid["zzt-k-m1"]), eq(schema.matches.womanProfileId, kid["zzt-k-w1"])));
+    assert("N23 双方保留遇同组合手动待发送时直接发布且不重复", sameManualPublished.length === 1 && sameManualPublished[0].state === "sent" && sameManualPublished[0].reason === retainedLib.RETAINED_MATCH_REASON);
+
+    const oldDsResult = await dsMatchLib.getSetting(dsMatchLib.DS_RESULT_KEY);
+    await dsMatchLib.setSetting(dsMatchLib.DS_RESULT_KEY, JSON.stringify({ weekKey: week, ranAt: new Date().toISOString(), eligibleCount: 0, globalSum: 0, droppedDuplicates: [], skippedCount: { 配对过: 0, 异地: 0, 同班: 0, 时间无交集: 0, 地点无交集: 0 }, scoringFailures: [], globalPairs: [], localMen: [], localWomen: [], unmatchedMen: [], unmatchedWomen: [] }));
+    const retainedResult = await call("dsMatchResult", undefined, undefined, adminAuth);
+    assert("N24 后台结果独立展示保留配对且不混入 AI 配对", retainedResult.ok && retainedResult.data.globalPairs.length === 0 && retainedResult.data.retainedPairs.some((p: any) => p.man === `${P}凯男一` && p.woman === `${P}凯女一`) && retainedResult.data.retainedPairs.some((p: any) => p.man === `${P}凯男二` && p.woman === `${P}凯女二`));
+    const oldWeekArchive = await dsMatchLib.getSetting(`${dsMatchLib.DS_RESULT_WEEK_PREFIX}${week}`);
+    await db.delete(schema.settings).where(inArray(schema.settings.key, [dsMatchLib.DS_RESULT_KEY, `${dsMatchLib.DS_RESULT_WEEK_PREFIX}${week}`]));
+    const withoutAiArchive = await call("dsMatchResult", undefined, undefined, adminAuth);
+    assert("N25 没有 AI 归档也独立显示保留配对和实际配对", withoutAiArchive.ok && withoutAiArchive.data.hasAiResult === false && withoutAiArchive.data.retainedPairs.some((p: any) => p.matchId === retainedRows[0].id) && withoutAiArchive.data.actualPairs.some((p: any) => p.matchId === retainedRows[0].id && p.state === "sent"));
+    const historicalActual = await call("dsMatchResult", { weekKey: prevWeek }, undefined, adminAuth);
+    const actualWeeks = await call("dsMatchWeeks", undefined, undefined, adminAuth);
+    assert("N26 历史结果读实际配对且实际记录周可切换", historicalActual.ok && historicalActual.data.actualPairs.some((p: any) => p.man === `${P}新用户一` && p.woman === `${P}新用户二` && p.state === "sent") && actualWeeks.ok && actualWeeks.data.weeks.includes(prevWeek));
+    const priorityProfiles = await db.select().from(schema.profiles).where(inArray(schema.profiles.id, [n1Profile.id, n2Profile.id]));
+    const retainedLocks = await retainedLib.ensureMutualRetainedMatches(week);
+    const retainedCandidates = dsMatchLib.filterAiMatchRows(priorityProfiles, week, new Set(), retainedLocks.ids);
+    const manualCandidates = dsMatchLib.filterAiMatchRows(priorityProfiles, week, new Set([n1Profile.id, n2Profile.id]), new Set());
+    assert("N27 手动与双方保留用户在 AI 候选池中均为零", retainedCandidates.length === 0 && manualCandidates.length === 0);
+    if (oldDsResult === null) await db.delete(schema.settings).where(eq(schema.settings.key, dsMatchLib.DS_RESULT_KEY));
+    else await dsMatchLib.setSetting(dsMatchLib.DS_RESULT_KEY, oldDsResult);
+    if (oldWeekArchive !== null) await dsMatchLib.setSetting(`${dsMatchLib.DS_RESULT_WEEK_PREFIX}${week}`, oldWeekArchive);
+    delete process.env.BOT_FORCE_PHASE;
+
+    // ============ O. 时间模拟环境边界（只操作本地测试账号） ============
+    console.log("O. staging 可模拟 · prod 硬拒绝 · 业务数据保留");
+    const { cstDayKey: cstDayKeyLib } = await import("../api/lib/smsMatch");
+    process.env.TZ_ENV = "staging";
+    const simNoHeader = await call("memberSimStart", undefined, cookieN1);
+    assert("O1 staging 缺少模拟请求头也不能开启", simNoHeader.ok && simNoHeader.data.ok === false);
+    const simStart = await call("memberSimStart", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    assert("O2 simDate 为空时可通过接口开启模拟，不依赖预置数据", simStart.ok && simStart.data.ok === true && simStart.data.simDate === cstDayKeyLib());
+    const simInfo = await call("memberMatchInfo", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    assert("O3 staging 会员信息使用已开启的模拟日期", simInfo.ok && simInfo.data.sim?.date === simStart.data.simDate);
+    const simNext = await call("memberSimNextDay", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    assert("O4 staging 可进入下一天", simNext.ok && simNext.data.ok === true && simNext.data.simDate > simStart.data.simDate);
+    const { stagingAdminNow } = await import("../api/lib/stagingAdminTime");
+    const stagingAdminTime = await stagingAdminNow(new Request("http://test.local", { headers: { "x-tz-sim": "1" } }));
+    const expectedSimTime = new Date(`${simNext.data.simDate}T12:00:00+08:00`);
+    assert("O4e staging 管理员配对与会员使用同一模拟周", enrollLib.isoWeekKey(stagingAdminTime) === enrollLib.isoWeekKey(expectedSimTime));
+    const notesBeforeReset = await db.select().from(schema.webMessages).where(eq(schema.webMessages.fromProfileId, n1Profile.id));
+    const matchBeforeReset = await db.select().from(schema.matches).where(eq(schema.matches.id, retainedRows[0].id));
+    const simReset = await call("memberSimReset", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    const notesAfterReset = await db.select().from(schema.webMessages).where(eq(schema.webMessages.fromProfileId, n1Profile.id));
+    const matchAfterReset = await db.select().from(schema.matches).where(eq(schema.matches.id, retainedRows[0].id));
+    assert("O5 回到本周二只改时间，不删除纸条或清空配对", simReset.ok && simReset.data.ok === true && notesAfterReset.length === notesBeforeReset.length && matchAfterReset[0]?.state === matchBeforeReset[0]?.state && matchAfterReset[0]?.reason === matchBeforeReset[0]?.reason);
+    process.env.TZ_ENV = "prod";
+    const prodStart = await call("memberSimStart", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    const prodNext = await call("memberSimNextDay", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    const prodReset = await call("memberSimReset", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    assert("O6 prod 即使伪造模拟请求头也拒绝全部模拟写接口", prodStart.data?.ok === false && prodNext.data?.ok === false && prodReset.data?.ok === false);
+    const prodInfo = await call("memberMatchInfo", undefined, cookieN1, undefined, { "x-tz-sim": "1" });
+    assert("O7 prod 即使账号存在 simDate 也始终按真实时间", prodInfo.ok && prodInfo.data.sim === null);
+    if (oldTzEnv === undefined) delete process.env.TZ_ENV; else process.env.TZ_ENV = oldTzEnv;
 
     // ============ 收尾 ============
     console.log("\n============================");

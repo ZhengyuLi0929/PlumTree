@@ -39,6 +39,10 @@ export async function readAdminToken(token: string) {
 export function tokenFromRequest(req: Request) {
   const cookies = parse(req.headers.get("cookie") ?? "");
   if (cookies[ADMIN_COOKIE]) return cookies[ADMIN_COOKIE];
+  // staging 的 Authorization 必须留给浏览器 Basic Auth，后台令牌走独立请求头。
+  const dedicated = req.headers.get("x-tz-admin-token")?.trim();
+  if (dedicated) return dedicated;
+  // 保留 Bearer 兼容：命令行、旧客户端及无 Basic Auth 的环境仍可使用。
   const auth = req.headers.get("authorization");
   if (auth?.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim();
   return "";

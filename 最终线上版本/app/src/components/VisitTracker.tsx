@@ -11,7 +11,7 @@ export function VisitTracker() {
 
   useEffect(() => {
     const path = `${window.location.pathname}${window.location.search}`;
-    if (path.startsWith("/admin") || path.startsWith("/stats")) return;
+    if (path.startsWith("/admin") || path.startsWith("/stats") || path.startsWith("/deploy-check")) return;
     const key = `tz_visit_${todayKey()}`;
     if (sessionStorage.getItem(key)) return;
     sessionStorage.setItem(key, "1");

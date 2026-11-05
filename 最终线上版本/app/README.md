@@ -25,7 +25,7 @@ npm start              # 生产模式（NODE_ENV=production node dist/boot.js）
 ```
 api/boot.ts            Hono 入口：/api/trpc/*（tRPC）｜ /api/wecom/callback（企微回调）｜
                        /api/sms/inbound（短信上行）｜ /api/photos/:file（用户照片）
-api/responseRouter.ts  全部 tRPC 端点（测试提交/报名/会员登录/管理后台/统计导出）
+api/responseRouter.ts  扁平聚合出口；具体端点按业务拆在 api/routers/
 api/lib/botBrain.ts    月老主流程：绑定→确认→回访→传话→闲聊（LLM）
 api/lib/scheduler.ts   每周调度 tick：周三生成配对 → 周五确认短信 → 周六轮空 → 周一回访
 api/lib/smsMatch.ts    短信侧匹配状态机（周三空投/小纸条/【匹配】【不匹配】）
@@ -42,10 +42,11 @@ db/schema.ts + api/queries/connection.ts  表结构；ensureTable() 惰性建表
 
 **入口**：主页欢迎页双入口——「开始测试」进测验流程；「我已报名，登录查看」进 /me 登录。测验结果页另有「保存结果」卡：姓名 + 手机号 + 验证码 + 勾选《隐私政策》→ `memberRegister` 创建/复用档案 → 进 /me（`profiles` 的 `birth_year`/`city`/`grad_class` 可空，进 /me 后再补全）。
 
-**登录**（姓名 + 手机号 + 验证码；`otp_codes` 表，60s 重发 / 每小时 5 次）：
-- 手机号有记录但姓名对不上 → 拒绝
-- 姓名在册但没手机号（名单外四人）→ 任意手机号 + 验证码登录，并写入该手机号
-- 姓名不在册 → 拒绝
+**登录与注册**：会员页使用姓名 + 手机号 + 密码；测试结果页的「保存结果」仍保留短信验证码注册通道。
+- 新用户密码注册会优先认领唯一的同姓名、未绑手机号档案，保留原测试和资料；没有待认领档案时才创建账号。
+- 同名待绑定档案多于一份时返回冲突并要求人工确认，不能随意选择或静默创建重复账号。
+- 已登录用户重新测试通过 `responses_v3.profile_id` 关联当前账号；会员页读取账号下最新测试，不再只依赖单次 `sessionId`。
+- 合并后的源档案保留原始数据并标记 `merged_into_profile_id`，不再作为独立账号登录、认领或参与匹配。
 
 开发模式（未配短信且非生产）`sendLoginCode` 返回 `devCode`，验证码直接显示在页面上。
 
@@ -55,7 +56,7 @@ db/schema.ts + api/queries/connection.ts  表结构；ensureTable() 惰性建表
 - MBTI 独立卡片：`src/data/mbti.ts` + `public/mbti/*.svg`，程序化形象 + 中文昵称 + ≤30 字爱情指南
 - 人格维度条下方附含义解释
 
-本地预览：`/me?preview=1`（仅 dev）。
+会员页假数据预览：`/me?preview=142857`；预览写库仍只在本地开发环境生效。
 
 ## 关键环境变量
 

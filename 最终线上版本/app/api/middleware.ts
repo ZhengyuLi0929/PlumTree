@@ -8,3 +8,4 @@ const t = initTRPC.context<TrpcContext>().create({
 
 export const createRouter = t.router;
 export const publicQuery = t.procedure;
+export const mergeRouters = t.mergeRouters;
