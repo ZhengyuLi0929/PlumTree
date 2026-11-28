@@ -1,11 +1,25 @@
 # dependencies
 /node_modules
 /frontend/node_modules
+**/node_modules
 
 # build output
 /dist
 /build
+**/dist
 
 # environment files
 .env
 .env.local
+
+# os
+.DS_Store
+
+/十年*
+
+
+# 用户照片上传目录
+最终线上版本/app/data/
+
+# 种子用户初始密码（凭证，绝不入库）
+种子用户初始密码*.csv
