@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>同频 · 校友恋爱匹配｜交互原型</title>
+<style>
+:root{--ink:#263e37;--muted:#6d7b73;--green:#315d4e;--line:#dfe5dc;--paper:#fffef9}*{box-sizing:border-box}body{margin:0;background:#f0f2eb;color:var(--ink);font:15px/1.7 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}button{font:inherit;cursor:pointer}button:focus-visible,summary:focus-visible{outline:3px solid #bc7f42;outline-offset:4px}.shell{max-width:1120px;margin:auto;padding:32px 28px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:35px}.brand{font-size:23px;font-weight:750;letter-spacing:3px}.brand small{display:block;font-size:10px;letter-spacing:2px;font-weight:500}.demo{font-size:12px;border:1px solid #c9d3c5;border-radius:30px;padding:5px 13px}main{display:grid;grid-template-columns:300px 1fr;gap:55px}.eyebrow{font-size:11px;letter-spacing:3px;color:var(--muted)}h1{font-size:31px;line-height:1.4;margin:10px 0 14px}p{margin:0 0 18px}.intro{color:var(--muted);font-size:14px}.switcher{display:grid;gap:9px;margin:28px 0}.switcher button{text-align:left;background:transparent;border:1px solid var(--line);border-radius:12px;padding:12px 16px;color:var(--muted)}.switcher button[aria-pressed=true]{background:var(--green);color:white;border-color:var(--green)}.num{display:inline-block;font-size:11px;opacity:.65;width:28px}.note{font-size:12px;color:var(--muted)}.phone{max-width:510px;width:100%;margin:0 auto;background:var(--paper);border:1px solid #d8dfd4;border-radius:28px;overflow:hidden;box-shadow:0 20px 60px #344a3710}.phone-top{padding:20px 25px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;font-size:12px}.phone-top strong{letter-spacing:2px}.content{padding:30px}.week{font-size:12px;color:var(--muted)}.tag{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;background:#e9eee4;margin:18px 0 12px}.symbol{height:92px;display:flex;align-items:center;justify-content:center;margin:10px auto 20px}.orb{width:65px;height:65px;border:1px solid #b9c9b7;border-radius:50%;display:grid;place-items:center;font-size:29px;background:#f1f4e9;box-shadow:18px -8px 0 -3px #f4e9dc}h2{font-size:26px;line-height:1.4;margin:0 0 13px;letter-spacing:1px}.body{color:var(--muted);font-size:14px;min-height:70px}.info{padding:16px;background:#f3f5ee;border-radius:13px;font-size:13px;margin:22px 0}.info strong{display:block;margin-bottom:4px}.primary,.secondary{width:100%;padding:13px 12px;border-radius:12px}.primary{background:var(--green);border:1px solid var(--green);color:white}.secondary{background:transparent;border:1px solid var(--line);color:var(--green);margin-top:10px}.fine{font-size:11px;color:var(--muted);text-align:center;margin:14px 0 0}.steps{display:flex;justify-content:space-between;padding:19px 24px;background:#f7f8f2;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}.steps .current{color:var(--green);font-weight:750}footer{margin-top:36px;padding-top:20px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}details{margin-top:20px;font-size:13px}summary{cursor:pointer}code{word-break:break-word}dialog{border:1px solid var(--line);border-radius:20px;padding:25px;width:min(90vw,420px);color:var(--ink);background:var(--paper)}dialog::backdrop{background:#152e2966}dialog h3{margin-top:0}dialog p{white-space:pre-line;font-size:14px;color:var(--muted)}@media(max-width:760px){.shell{padding:20px 18px}header{margin-bottom:25px}main{grid-template-columns:1fr;gap:20px}h1{font-size:26px}.switcher{display:flex;overflow-x:auto;gap:8px;margin:18px 0 10px;padding:3px 3px 10px}.switcher button{white-space:nowrap;padding:9px 12px;font-size:12px}.num{width:20px}.intro{margin-bottom:0}.content{padding:25px}.phone{border-radius:22px}.note{margin-bottom:0}.body{min-height:0}footer{margin-top:25px}}
+</style>
+</head>
+<body>
+<div class="shell">
+<header><div class="brand">同频<small>ALUMNI CONNECTION</small></div><span class="demo">交互原型 · 演示数据</span></header>
+<main>
+<section aria-label="原型控制台"><div class="eyebrow">A LITTLE CLOSER, EVERY WEEK</div><h1>从校友，<br>到更近一点。</h1><p class="intro">每周一次认真相遇的机会。<br>让每一步，都有清楚的回应。</p><nav class="switcher" aria-label="切换用户状态" id="switcher"></nav><p class="note">↑ 点击预览五种状态。所有操作仅在当前页面演示，不会报名、扣费或联系任何人。</p><details><summary>开发标注与状态规则</summary><p>状态由服务端按用户与活动周期返回。未报名 = 本周未参与；未匹配 = 已参与，但本周没有合适结果。结束状态保留本周参与结果，不覆盖历史记录。</p><p>日期、费用、退款规则、资料和联系方式均须由真实业务接口提供。此原型不预设收费与退款政策。</p><p>接入位置：源代码中的 <code>API_ADAPTER</code> 与 <code>handleAction</code>。上线时移除演示控制台并关闭 DEMO_MODE。</p></details></section>
+<section class="phone" aria-label="用户端预览"><div class="phone-top"><strong>同频 · 本周匹配</strong><span>校友专属</span></div><div class="content" id="view" aria-live="polite" aria-atomic="true"></div><div class="steps" aria-label="参与流程"><span id="step0">01 报名</span><span id="step1">02 匹配</span><span id="step2">03 相遇</span></div></section>
+</main>
+<footer>交付原型 v1.0 · 所有日期与人物均为示例 · 身份认证、匹配规则、支付和隐私授权需由业务系统实现。</footer>
+</div>
+<dialog id="modal" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalBody"></p><button class="primary" id="modalClose">知道了</button></dialog>
+<script>
+'use strict';
+const DEMO_MODE = true;
+// API_ADAPTER：建议接口契约，未对接任何真实服务。状态以服务端为准。
+// GET /api/matching/current -> {cycleId,status,startsAt,signupClosesAt,resultAt,endsAt,participation,match}
+// status: NOT_ENROLLED | WAITING | UNMATCHED | MATCHED | ENDED
+// participation: NOT_ENROLLED | ENROLLED；ENDED 必须保留 participation 与本周结果。
+// POST /api/cycles/:cycleId/enroll（须先展示费用/规则/授权；支付如适用，由后端验证）
+// PATCH /api/me/preferences；GET /api/matches/:id；POST /api/cycles/:cycleId/feedback
+// 真实接入需处理登录、加载、空数据、超时、重复提交与服务端状态已变更。
+const API_ADAPTER = {
+ async loadCurrent(){throw new Error('请接入真实状态接口');},
+ async perform(action){throw new Error('请接入真实操作接口：'+action);}
+};
+const states = {
+ NOT_ENROLLED:{label:'尚未报名',tag:'本周未参与',icon:'✧',title:'这周，认识一位新校友',body:'你还没有报名本周匹配。完成报名后，我们会根据双方意愿与偏好，为你寻找合适的校友。',infoTitle:'先了解，再决定',info:'报名截止：10月29日 周四 20:00。报名费用与参与规则将在确认前展示。',cta:'了解规则并报名',action:'enroll',secondary:'查看参与流程',second:'rules',step:0},
+ WAITING:{label:'等待匹配',tag:'已报名 · 等待结果',icon:'◷',title:'你的期待，我们收到了',body:'本周报名已完成，正在等待匹配结果。我们会综合双方偏好与参与情况认真安排，报名不代表一定匹配成功。',infoTitle:'结果公布时间',info:'10月30日 周五 18:00。公布前可查看和更新匹配偏好。',cta:'查看匹配偏好',action:'preferences',secondary:'查看本周安排',second:'schedule',step:1},
+ UNMATCHED:{label:'本周未匹配成功',tag:'已参与 · 本周未匹配',icon:'≈',title:'这周，先把期待留住',body:'你已参与本周匹配，但这次暂未找到双方都合适的校友。这不代表你不够好，也不会影响你下一次参与。',infoTitle:'本周结果已公布',info:'本周不再安排新的匹配。你可以调整偏好，下周开放后再决定是否报名。费用处理请以报名时确认的规则和实际订单为准。',cta:'调整下次匹配偏好',action:'preferences',secondary:'查看参与记录',second:'history',step:1},
+ MATCHED:{label:'匹配成功',tag:'已参与 · 匹配成功',icon:'♡',title:'有一位校友，也想认识你',body:'本周已为你匹配到一位校友。先了解彼此，再共同决定是否安排一次周末见面。',infoTitle:'林同学 · 示例资料',info:'校友身份已认证（演示） · 喜欢散步与展览。更多资料仅在双方授权范围内展示。',cta:'查看匹配对象',action:'match',secondary:'查看周末见面建议',second:'date',step:2},
+ ENDED:{label:'本周已结束',tag:'本周周期已结束',icon:'✓',title:'本周告一段落',body:'谢谢你把相遇留在生活里。本周匹配流程已经结束，你可以回顾结果，也可以告诉我们这次的感受。',infoTitle:'本周记录：已参与 · 匹配成功（示例）',info:'本周结束不会删除历史结果。下期时间待公布，报名开放后需由你主动确认参与。',cta:'回顾本周记录',action:'history',secondary:'提交本周反馈',second:'feedback',step:2}
+};
+let current='NOT_ENROLLED';
+const view=document.getElementById('view'), nav=document.getElementById('switcher'), modal=document.getElementById('modal');
+function node(tag,text,className){const el=document.createElement(tag);el.textContent=text;if(className)el.className=className;return el;}
+function render(key){
+ if(!Object.hasOwn(states,key)){showModal('状态暂不可用','请稍后重试或联系支持。');return;}
+ current=key;const s=states[key];view.replaceChildren();
+ view.append(node('div','第 026 期 · 2026.10.26 — 11.01（演示）','week'),node('div',s.tag,'tag'));
+ const symbol=node('div','','symbol');symbol.setAttribute('aria-hidden','true');symbol.append(node('div',s.icon,'orb'));view.append(symbol,node('h2',s.title),node('p',s.body,'body'));
+ const info=node('div','','info');info.append(node('strong',s.infoTitle),node('span',s.info));view.append(info);
+ const primary=node('button',s.cta,'primary');primary.onclick=()=>handleAction(s.action);const secondary=node('button',s.secondary,'secondary');secondary.onclick=()=>handleAction(s.second);view.append(primary,secondary,node('p','演示操作 · 无真实报名、支付或消息发送','fine'));
+ nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.state===key)));
+ for(let i=0;i<3;i++)document.getElementById('step'+i).classList.toggle('current',i===s.step);
+}
+function showModal(title,body){document.getElementById('modalTitle').textContent=title;document.getElementById('modalBody').textContent=body;modal.showModal();}
+// API 接入点：替换演示弹窗为真实页面或请求；成功后重新 loadCurrent，勿由客户端推断报名或支付成功。
+async function handleAction(action){
+ if(!DEMO_MODE){try{await API_ADAPTER.perform(action);const data=await API_ADAPTER.loadCurrent();render(data.status);}catch(e){showModal('操作未完成','请稍后重试。你的状态仍以服务端记录为准。');}return;}
+ const demos={
+ enroll:['报名流程 · 演示','真实产品应先展示参与规则、费用与隐私授权，再由用户确认。此处未创建订单或报名。\n如需预览报名后的页面，请在左侧或上方切换至「等待匹配」。'],
+ rules:['参与流程 · 演示','校友认证 → 查看规则与报名 → 等待双方匹配 → 查看结果 → 自主沟通与约会。\n具体门槛、截止时间与费用政策由业务方确认。'],
+ preferences:['匹配偏好 · 演示','接入个人偏好编辑页，展示已保存的真实数据、可编辑范围及本期生效截止时间。此处没有修改任何资料。'],
+ schedule:['本周安排 · 演示','周四 20:00 报名截止\n周五 18:00 公布结果\n周末 双方自主安排见面\n以上时间仅为原型示例。'],
+ history:['参与记录 · 演示','当前预览：'+states[current].label+'。\n真实产品按周期展示是否报名、匹配结果与订单情况；结束状态应保留原有记录。'],
+ match:['匹配对象 · 演示','林同学为虚构人物。真实页面需校验当前用户的访问权限，仅展示双方授权的资料；联系方式须经过单独授权。'],
+ date:['周末见面建议 · 演示','双方确认时间与地点，优先选择公共场所。活动消费由双方自行确认；商家、预约和优惠信息需接入真实数据。'],
+ feedback:['本周反馈 · 演示','真实产品可提供匹配体验、是否沟通与改进建议等选项，并说明反馈的使用范围。此处未收集或提交反馈。']};
+ showModal(...demos[action]);
+}
+Object.entries(states).forEach(([key,s],i)=>{const b=node('button','');b.dataset.state=key;b.append(node('span',String(i+1).padStart(2,'0'),'num'),document.createTextNode(s.label));b.onclick=()=>render(key);nav.append(b);});
+document.getElementById('modalClose').onclick=()=>modal.close();
+if(DEMO_MODE)render(current);else API_ADAPTER.loadCurrent().then(data=>render(data.status)).catch(()=>showModal('暂时无法获取状态','请检查网络后重试。'));
+</script>
+</body></html>
